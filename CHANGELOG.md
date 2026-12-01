@@ -1,8 +1,9 @@
 # Changelog
 
-## 0.5.46 — unreleased
+## 0.5.46 — 2026-12-01
 
-Follows brieflow 1.5.2: named secondary objects (`phenotype.second_objs`).
+Follows brieflow 1.5.2 (brieflow-analysis `v1.5.2`): named secondary objects
+(`phenotype.second_objs`).
 
 - **Interview row** for the phenotype notebook's `SECOND_OBJS` (`{name: {"channel": ..., <config
   key>: value}}`, gated on `SECOND_OBJ_DETECTION`), prefilled from the optional
