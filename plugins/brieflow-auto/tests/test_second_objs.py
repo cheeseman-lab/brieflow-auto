@@ -138,6 +138,8 @@ def test_preflight_checks_count_mode_and_derived_objects():
         "both": {"from": {"overlap": ["foci", "dna"]}},
         "rest": {"from": {"parent_minus": ["foci", "dna"]}},
         "near": {"from": {"touching": ["foci", "dna"]}},
+        "mine": {"from": {"custom": ["foci"]}, "function": {"name": "f", "source": "def f(): ..."}},
+        "lone": {"from": {"custom": []}, "function": {"name": "f", "source": "def f(): ..."}},
     }}}
     assert pf.validate_second_objs(good, _guards()) == []
 
@@ -146,9 +148,10 @@ def test_preflight_checks_count_mode_and_derived_objects():
         "late": {"second_obj_mode": "tally"},
         "odd": {"from": {"union": ["late"]}},
         "alone": {"from": {"touching": ["late"]}},
+        "bare": {"from": {"custom": ["late"]}},
     }}}
     codes = sorted(i.code for i in pf.validate_second_objs(bad, _guards()))
-    assert codes == ["SECOND_OBJ_FROM_INVALID"] * 3 + ["SECOND_OBJ_MODE_INVALID"]
+    assert codes == ["SECOND_OBJ_FROM_INVALID"] * 4 + ["SECOND_OBJ_MODE_INVALID"]
 
 
 def _canonical_phenotype() -> Path | None:

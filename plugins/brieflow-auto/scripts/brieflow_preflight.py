@@ -488,13 +488,16 @@ def validate_second_objs(config: dict, surface: BrieflowSurface) -> list[Issue]:
             earlier = list(specs)[: list(specs).index(name)]
             sources = [s for v in (derived_from or {}).values() for s in (v or [])]
             ops = set(derived_from or {})
-            if ops not in ({"overlap"}, {"parent_minus"}, {"touching"}) or not sources \
+            custom = ops == {"custom"} and (merged.get("function") or {}).get("source")
+            if ops not in ({"overlap"}, {"parent_minus"}, {"touching"}, {"custom"}) \
+                    or (ops == {"custom"} and not custom) or (not sources and not custom) \
                     or (ops == {"touching"} and len(sources) < 2) \
                     or any(s not in earlier for s in sources):
                 issues.append(Issue(
                     severity="HIGH", code="SECOND_OBJ_FROM_INVALID",
-                    message=f"`{name}.from` must be overlap, touching (two or more) or "
-                            f"parent_minus over objects defined before it ({earlier})",
+                    message=f"`{name}.from` must be overlap, touching (two or more), "
+                            f"parent_minus or custom (with a registered function) over "
+                            f"objects defined before it ({earlier})",
                     suggestion="List the source objects earlier in second_objs",
                 ))
             continue
