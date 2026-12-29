@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.5.47 — 2026-12-29
+
+Follows brieflow 1.5.3 (brieflow-analysis `v1.5.3`, where `mozzarellm` and `python-dotenv`
+are core dependencies and the dry-run price estimate runs keyless) and hardens genome-scale
+multi-plate runs.
+
+- **Per-plate completion verification (`verify_phase_plates`, `brieflow_phases.py`):**
+  checks that every expected plate and well in the phase combo table has its outputs on disk
+  before `brieflow_run.py`, `brieflow_recover.py`, `brieflow_runloop.py` or `brieflow_runner.py`
+  can declare a phase complete. Partial terminal markers left by earlier plates in a
+  plate-sequential run can no longer mask a failed or unstarted later plate, and Slurm
+  `NODE_FAIL`/`PREEMPTED` faults are classified as transient and retried.
+- **Per-plate SBS QC and full-panel cluster QC (`brieflow_qc.py`):** multi-plate SBS QC now
+  emits and gates per-plate metrics (`plate_<P>__*`) alongside pooled phase rates, flags
+  failing wells as advisory warnings, and records every plate's eval file in `provenance`.
+  Cluster QC restricts `recall_at_target_granularity` and `genes_per_cluster_at_target` to
+  the full-panel clustering so a single-marker combo cannot hijack the gate.
+- **Data-scaled memory capped at node size (`brieflow_screen_geometry.py`,
+  `brieflow_resolve_resources.py`, `brieflow_compute.py`, `brieflow_recover.py`,
+  `brieflow_runloop.py`):** probes phenotype channel count, library gene count, per-plate
+  tile counts, and upstream parquet footers (phenotype and merge) to scale merge, aggregate,
+  cluster and HCS-finalize memory from actual data size, capped at the Slurm partition's
+  largest node memory (`probe_partition_max_mem_mb`). OOM recovery uses a 2x step at or above
+  64 GB (clamped at node ceiling instead of overshooting) and budgets OOM retries per rule
+  rather than exhausting a phase's attempts across unrelated rules.
+- **Phase notebooks in a Slurm allocation with scaling timeout (`brieflow_runner.py`):**
+  with `--backend slurm`, `run_phase_notebook` executes on a compute node via `srun` (never
+  on the head node) with data-scaled memory and timeout (overridable via
+  `BRIEFLOW_NOTEBOOK_TIMEOUT_S`), writes explicit `TimeoutExpired` / exit diagnostics to the
+  notebook log, and refuses to pick `FINAL_LEIDEN_RESOLUTIONS` from a truncated/failed cluster
+  notebook pass.
+- **Honest ending for `analyze` / `mozzarellm` (`brieflow_resolvers.py`, `brieflow_runner.py`,
+  `brieflow_env_file.py`, `brieflow_screen_yaml.py`):** `analyze` is no longer a silent
+  notebook-only no-op (`NOTEBOOK_ONLY_PHASES = {"classify"}`). `RUN_ANALYZE` defaults to
+  `True`, `RESOLUTION_METRIC` defaults to `"balanced"`, and `CHANNEL_COMBO`, `CELL_CLASS`,
+  `LEIDEN_RESOLUTION` and `MOZZARELLM_EXTRA_CLUSTERINGS` are predefined at phase time using
+  brieflow's own `panel_tier_clusterings`, `panel_tier` (`full panel`, `grouped panel`,
+  `DNA-only baseline`) and `find_optimal_resolution`. After `7_analyze.py` runs the keyless
+  dry-run estimate, the runner writes `.brieflow/mozzarellm_price_review.json` and stops for
+  approval (`--approve-mozzarellm`), verifies the provider API key in `analysis/.env` (created
+  mode `0600` and git-ignored at setup via `brieflow_env_file.py`, never printed), runs
+  `flow.sh mozzarellm`, and verifies outputs before declaring complete. Skipping annotation
+  (`RUN_ANALYZE=False`) is reported explicitly instead of claiming full completion.
+  `brieflow_screen_yaml.py` surfaces and fills missing `phenotype.channels[].description`
+  fields for mozzarellm's screen context.
+- **No launch-review churn on memory-only edits (`brieflow_launch_review.py`,
+  `brieflow_runner.py`):** `review_hash` hashes runner-resolved rows (`auto-probe` and
+  `agent-resolved` buckets) as one stable token across their `None -> auto-probe /
+  tuned-confirmed` transition, skips re-probing raw data when `preprocess` is already done,
+  persists `.brieflow/launch_review.approved.json`, and prints the exact differing keys when
+  the launch gate fires.
+
 ## 0.5.46 — 2026-12-01
 
 Follows brieflow 1.5.2 (brieflow-analysis `v1.5.2`): named secondary objects

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass, field, asdict
 from html import escape as _he
 from pathlib import Path
@@ -182,62 +183,149 @@ def _eval_files(phase_root: Path, eval_type: str, basename: str) -> list[Path]:
     return sorted(base.rglob(f"*{basename}")) if base.exists() else []
 
 
+_PREFIX_PLATE_RE = re.compile(r"^P-([^_]+)__")
+
+
+def _plate_label_from_eval_file(path: Path, eval_type_dir: Path) -> str | None:
+    """Extract the plate identifier from either subdir (<plate>/...) or prefix (P-<plate>__...)."""
+    m = _PREFIX_PLATE_RE.match(path.name)
+    if m:
+        return m.group(1)
+    if path.parent != eval_type_dir:
+        return path.parent.name
+    return None
+
+
+def _sbs_mapping_metrics_for_df(
+    df: pd.DataFrame, *, prefix: str, level: str, src: str
+) -> list[Metric]:
+    total = float(df["total_cells__count"].sum())
+    single = float(df["1_barcode_cells__count"].sum())
+    anyb = float(df["1_or_more_barcodes__count"].sum())
+    out = [
+        Metric(f"{prefix}single_map_rate", (single / total) if total else None, "rate",
+               level, source_file=src),
+        Metric(f"{prefix}any_map_rate", (anyb / total) if total else None, "rate",
+               level, source_file=src),
+    ]
+    if not prefix:
+        out.append(Metric("total_cells", total, "count", level, source_file=src))
+    if "1_gene_cells__count" in df.columns:
+        gene = float(df["1_gene_cells__count"].sum())
+        anyg = float(df["1_or_more_genes__count"].sum())
+        out.append(
+            Metric(f"{prefix}single_gene_map_rate", (gene / total) if total else None,
+                   "rate", level, source_file=src)
+        )
+        if not prefix:
+            out.append(
+                Metric("any_gene_map_rate", (anyg / total) if total else None,
+                       "rate", level, source_file=src)
+            )
+    return out
+
+
+def _sbs_seg_metrics_for_df(
+    df: pd.DataFrame, *, prefix: str, level: str, src: str
+) -> list[Metric]:
+    cols = set(df.columns)
+    out: list[Metric] = []
+    if "initial_cells" in cols and "final_cells" in cols:
+        init_cells = float(df["initial_cells"].sum())
+        final_cells = float(df["final_cells"].sum())
+        out.append(
+            Metric(f"{prefix}cell_retention", (final_cells / init_cells) if init_cells else None,
+                   "rate", level, source_file=src)
+        )
+    if "initial_nuclei" in cols and "final_nuclei" in cols:
+        init_nuclei = float(df["initial_nuclei"].sum())
+        final_nuclei = float(df["final_nuclei"].sum())
+        out.append(
+            Metric(f"{prefix}nuclei_retention",
+                   (final_nuclei / init_nuclei) if init_nuclei else None,
+                   "rate", level, source_file=src)
+        )
+    return out
+
+
 def extract_sbs_qc(phase_root: Path, config: dict | None = None) -> list[Metric]:
     """phase_root = brieflow_output/sbs. Reads mapping_overview.tsv (count-
-    weighted single/any map rate, total cells) + segmentation_overview.tsv, and for a
-    combinatorial `frac` run the called-base composition and all-on rate
-    (brieflow_base_composition)."""
+    weighted single/any map rate, total cells) + segmentation_overview.tsv, emits
+    per-plate metrics when multiple plates are present so a failing plate cannot hide
+    behind a passing pooled average, and for a combinatorial `frac` run emits the
+    called-base composition and all-on rate (brieflow_base_composition)."""
     metrics: list[Metric] = []
     mp_files = _eval_files(phase_root, "mapping", "mapping_overview.tsv")
     if mp_files:
-        map_df = pd.concat([pd.read_csv(f, sep="\t") for f in mp_files], ignore_index=True)
-        total = float(map_df["total_cells__count"].sum())
+        mp_dfs = [(f, pd.read_csv(f, sep="\t")) for f in mp_files]
+        map_df = pd.concat([d for _, d in mp_dfs], ignore_index=True)
         # Gate on BARCODE-level mapping: it measures "did sequencing work". The
         # gene-level columns lose 55-68% of barcode-mapped cells and report
-        # impossible >100% per-well rates on some plates (2026-08-28: one plate
-        # 0.582 barcode vs 0.164 gene; 8 wells >100% on another), so gating on them
+        # impossible >100% per-well rates on some plates, so gating on them
         # fails good screens. Gene-level gets only a low floor (qc_gates.yaml) that
         # catches decoding at chance: many single-barcode cells, almost none in the library.
-        single = float(map_df["1_barcode_cells__count"].sum())
-        anyb = float(map_df["1_or_more_barcodes__count"].sum())
-        src = str(mp_files[0])
-        metrics += [
-            Metric("single_map_rate", (single / total) if total else None, "rate",
-                   "phase", source_file=src),
-            Metric("any_map_rate", (anyb / total) if total else None, "rate",
-                   "phase", source_file=src),
-            Metric("total_cells", total, "count", "phase", source_file=src),
-        ]
-        if "1_gene_cells__count" in map_df.columns:
-            gene = float(map_df["1_gene_cells__count"].sum())
-            anyg = float(map_df["1_or_more_genes__count"].sum())
-            metrics += [
-                Metric("single_gene_map_rate", (gene / total) if total else None,
-                       "rate", "phase", source_file=src),
-                Metric("any_gene_map_rate", (anyg / total) if total else None,
-                       "rate", "phase", source_file=src),
-            ]
+        metrics += _sbs_mapping_metrics_for_df(
+            map_df, prefix="", level="phase", src=str(mp_files[0])
+        )
+        if len(mp_dfs) > 1:
+            eval_mp_dir = phase_root / "eval" / "mapping"
+            for idx, (f, df) in enumerate(mp_dfs, start=1):
+                plate = _plate_label_from_eval_file(f, eval_mp_dir) or str(idx)
+                metrics += _sbs_mapping_metrics_for_df(
+                    df, prefix=f"plate_{plate}__", level="plate", src=str(f)
+                )
     seg_files = _eval_files(phase_root, "segmentation", "segmentation_overview.tsv")
     if seg_files:
-        seg_df = pd.concat([pd.read_csv(f, sep="\t") for f in seg_files], ignore_index=True)
-        cols = set(seg_df.columns)
-        src = str(seg_files[0])
-        if "initial_cells" in cols and "final_cells" in cols:
-            init_cells = float(seg_df["initial_cells"].sum())
-            final_cells = float(seg_df["final_cells"].sum())
-            metrics.append(
-                Metric("cell_retention", (final_cells / init_cells) if init_cells else None,
-                       "rate", "phase", source_file=src)
-            )
-        if "initial_nuclei" in cols and "final_nuclei" in cols:
-            init_nuclei = float(seg_df["initial_nuclei"].sum())
-            final_nuclei = float(seg_df["final_nuclei"].sum())
-            metrics.append(
-                Metric("nuclei_retention", (final_nuclei / init_nuclei) if init_nuclei else None,
-                       "rate", "phase", source_file=src)
-            )
+        seg_dfs = [(f, pd.read_csv(f, sep="\t")) for f in seg_files]
+        seg_df = pd.concat([d for _, d in seg_dfs], ignore_index=True)
+        metrics += _sbs_seg_metrics_for_df(
+            seg_df, prefix="", level="phase", src=str(seg_files[0])
+        )
+        if len(seg_dfs) > 1:
+            eval_seg_dir = phase_root / "eval" / "segmentation"
+            for idx, (f, df) in enumerate(seg_dfs, start=1):
+                plate = _plate_label_from_eval_file(f, eval_seg_dir) or str(idx)
+                metrics += _sbs_seg_metrics_for_df(
+                    df, prefix=f"plate_{plate}__", level="plate", src=str(f)
+                )
     metrics += _base_composition_metrics(phase_root, config)
     return metrics
+
+
+def _sbs_low_well_metrics(phase_root: Path, single_min: float | None) -> list[Metric]:
+    """Emit advisory well-level warnings for any well below the single_map_rate minimum."""
+    if single_min is None:
+        return []
+    mp_files = _eval_files(phase_root, "mapping", "mapping_overview.tsv")
+    eval_mp_dir = phase_root / "eval" / "mapping"
+    out: list[Metric] = []
+    for idx, f in enumerate(mp_files, start=1):
+        try:
+            df = pd.read_csv(f, sep="\t")
+        except Exception:
+            continue
+        if not {"well", "total_cells__count", "1_barcode_cells__count"} <= set(df.columns):
+            continue
+        plate = _plate_label_from_eval_file(f, eval_mp_dir) or str(idx)
+        for row in df.to_dict("records"):
+            total = float(row.get("total_cells__count") or 0)
+            if total <= 0:
+                continue
+            rate = float(row.get("1_barcode_cells__count") or 0) / total
+            if rate < single_min:
+                well = str(row["well"]).strip()
+                out.append(
+                    Metric(
+                        f"plate_{plate}_well_{well}__single_map_rate",
+                        rate,
+                        "rate",
+                        "well",
+                        threshold={"warn_below": single_min},
+                        status="warn",
+                        source_file=str(f),
+                    )
+                )
+    return out
 
 
 def _base_composition_metrics(phase_root: Path, config: dict | None) -> list[Metric]:
@@ -351,28 +439,80 @@ def extract_aggregate_qc(phase_root: Path) -> list[Metric]:
     ]
 
 
+def _combo_channel_count(combo: str, panel_channels: list[str] | None) -> int:
+    """Count how many channels a cluster combo directory name represents."""
+    # Legacy fixture names look like CeCl-all_ChCo-DAPI_GFP; strip the prefix.
+    if "_ChCo-" in combo:
+        combo = combo.split("_ChCo-", 1)[1]
+    parts = [p for p in combo.split("_") if p]
+    if panel_channels:
+        matched = 0
+        for ch in panel_channels:
+            wanted = [p for p in str(ch).split("_") if p]
+            if wanted and any(
+                parts[i : i + len(wanted)] == wanted
+                for i in range(len(parts) - len(wanted) + 1)
+            ):
+                matched += 1
+        if matched:
+            return matched
+    return len(parts)
+
+
+def _select_full_panel_cluster_files(
+    phase_root: Path, global_files: list[Path], config: dict | None
+) -> list[Path]:
+    """Restrict cluster QC to the full-panel clustering so single-marker combos
+    cannot hijack recall_at_target_granularity."""
+    if len(global_files) <= 1:
+        return global_files
+    panel_channels = list((config or {}).get("phenotype", {}).get("channel_names") or []) or None
+    scored: list[tuple[int, str, Path]] = []
+    for gf in global_files:
+        rel = gf.relative_to(phase_root).parts
+        combo = rel[0] if rel else ""
+        # Layout: <combo>/<cell_class>/<res>/... or <combo>/<compartment>/<cell_class>/<res>/...
+        cell_class = rel[-3] if len(rel) >= 3 else ""
+        scored.append((_combo_channel_count(combo, panel_channels), cell_class, gf))
+    max_ch = max(s[0] for s in scored)
+    full = [item for item in scored if item[0] == max_ch]
+    all_class = [gf for _, cls, gf in full if cls == "all"]
+    return all_class if all_class else [gf for _, _, gf in full]
+
+
 def extract_cluster_qc(
     phase_root: Path,
     target_genes_per_cluster: int = 20,
+    config: dict | None = None,
 ) -> list[Metric]:
-    """phase_root = brieflow_output/cluster. Reads enrichment JSONs.
+    """phase_root = brieflow_output/cluster. Reads enrichment JSONs from the
+    full-panel clustering (never single-marker sub-panels).
 
-    Globs phase_root/*/*/*/CB-Real__global_metrics.json
-    (path = <combo>/<cell_class>/<res>/) and the sibling
+    Globs phase_root/*/*/*/CB-Real__global_metrics.json (and compartment-split
+    phase_root/*/*/*/*/CB-Real__global_metrics.json) and the sibling
     CB-Real__integrated_results.json. Returns [] if no files found.
     """
-    global_files = sorted(phase_root.glob("*/*/*/CB-Real__global_metrics.json"))
+    global_files = sorted(
+        set(phase_root.glob("*/*/*/CB-Real__global_metrics.json"))
+        | set(phase_root.glob("*/*/*/*/CB-Real__global_metrics.json"))
+    )
     if not global_files:
         return []
 
+    if config is None:
+        cfg_fp = phase_root.parent.parent / "config" / "config.yml"
+        if cfg_fp.exists():
+            config = _read_config(cfg_fp)
+    panel_files = _select_full_panel_cluster_files(phase_root, global_files, config)
+
     best_recall: float | None = None
-    best_src = str(global_files[0])
+    best_src = str(panel_files[0])
     target_recall: float | None = None
     target_gpk: float | None = None
     target_dist = float("inf")
     target_src: str | None = None
 
-    for gf in global_files:
+    for gf in panel_files:
         try:
             gdata = json.loads(gf.read_text())
             recall = float(gdata["STRING"]["recall"])
@@ -453,7 +593,7 @@ def build_phase_qc(
             tgpc = int(cd.get("target_genes_per_cluster", 20))
             tol = int(cd.get("genes_per_cluster_tolerance", 5))
         cluster_defaults = {"target_genes_per_cluster": tgpc, "genes_per_cluster_tolerance": tol}
-        metrics = extractor(phase_root, target_genes_per_cluster=tgpc)
+        metrics = extractor(phase_root, target_genes_per_cluster=tgpc, config=config)
     elif phase == "sbs":
         metrics = extractor(phase_root, config=config)
     else:
@@ -461,7 +601,20 @@ def build_phase_qc(
 
     gates = gates if gates is not None else load_qc_gates()
     pgates = phase_gates(gates, phase)
+    extra_provenance: list[str] = []
+    if phase == "sbs":
+        extra_provenance = [
+            str(p)
+            for p in (
+                _eval_files(phase_root, "mapping", "mapping_overview.tsv")
+                + _eval_files(phase_root, "segmentation", "segmentation_overview.tsv")
+            )
+        ]
+        single_min = (pgates.get("single_map_rate") or {}).get("min")
+        metrics.extend(_sbs_low_well_metrics(phase_root, single_min))
     for m in metrics:
+        if m.level == "well" and m.status == "warn":
+            continue
         if phase == "cluster" and m.name == "genes_per_cluster_at_target":
             # warn-band: pass if within [target - tol, target + tol], warn otherwise
             tgpc = cluster_defaults.get("target_genes_per_cluster", 20)
@@ -474,9 +627,14 @@ def build_phase_qc(
                 m.status = "warn"
             m.threshold = {"warn_band": [tgpc - tol, tgpc + tol]}
             continue
-        g = pgates.get(m.name)
+        gate_key = (
+            m.name.split("__", 1)[1]
+            if m.level == "plate" and "__" in m.name
+            else m.name
+        )
+        g = pgates.get(gate_key)
         edge_ref = (gates.get(phase) or {}).get("edge_reference") or {}
-        if g and m.name in (edge_ref.get("metrics") or []):
+        if g and gate_key in (edge_ref.get("metrics") or []):
             if config is None:
                 config = _read_config(brieflow_output.parent / "config" / "config.yml")
             g = edge_scaled_gate(g, *_edge_geometry(config), edge_ref)
@@ -488,7 +646,9 @@ def build_phase_qc(
         metrics=metrics,
         overall_status=overall_status([m.status for m in metrics]),
         generated_at=generated_at,
-        provenance=sorted({m.source_file for m in metrics if m.source_file}),
+        provenance=sorted(
+            {m.source_file for m in metrics if m.source_file} | set(extra_provenance)
+        ),
     )
 
     eval_dir = phase_root / "eval"

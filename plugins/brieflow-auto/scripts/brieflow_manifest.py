@@ -19,7 +19,12 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 MANIFEST_SCHEMA = "brieflow-run-manifest/v1"
 MANIFEST_NAME = "run_manifest.json"
-_ENV_KEYS = ("BRIEFLOW_STOP_AFTER", "BRIEFLOW_QC_ADVISORY", "BRIEFLOW_SKIP_DISK_CHECK")
+_ENV_KEYS = (
+    "BRIEFLOW_STOP_AFTER",
+    "BRIEFLOW_QC_ADVISORY",
+    "BRIEFLOW_SKIP_DISK_CHECK",
+    "BRIEFLOW_NOTEBOOK_TIMEOUT_S",
+)
 
 
 def write_run_manifest(analysis_dir: Path | str, args, tag: str) -> Path:
@@ -63,6 +68,7 @@ def write_run_manifest(analysis_dir: Path | str, args, tag: str) -> Path:
             "only": getattr(args, "only", None),
             "accept_qc": getattr(args, "accept_qc", None),
             "accept_layout": getattr(args, "accept_layout", False),
+            "approve_mozzarellm": getattr(args, "approve_mozzarellm", False),
             "argv": list(sys.argv),
             "env_overrides": {k: os.environ.get(k) for k in _ENV_KEYS if os.environ.get(k)},
         },

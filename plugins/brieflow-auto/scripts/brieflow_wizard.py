@@ -46,6 +46,7 @@ from brieflow_resolvers import (  # noqa: E402
     KNOWN_UNIMPLEMENTED_PROBES as KNOWN_UNIMPLEMENTED_PROBES,
     RESOLVER_MAP as RESOLVER_MAP,
     resolve_phase as resolve_phase,
+    select_analyze_clusterings as select_analyze_clusterings,
     validate_resolver_coverage as validate_resolver_coverage,
 )
 from brieflow_probe import (  # noqa: E402

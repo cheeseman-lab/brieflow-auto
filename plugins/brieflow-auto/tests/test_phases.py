@@ -10,11 +10,11 @@ def test_views_derive_from_pipeline_phases(load_script):
     assert p.PHASE_ORDER == tuple(ph for ph, _ in p.PIPELINE_PHASES)
     # PHASES = full order minus the not-yet-built slots, order preserved.
     assert p.PHASES == [ph for ph in p.PHASE_ORDER if ph not in p.NOT_YET_BUILT]
-    # classify and analyze ship notebooks, so they are active phases, but
-    # neither has a snakemake module — their pipeline-run steps are no-ops.
+    # classify is notebook-only (no snakemake module); analyze drives mozzarellm.
     assert "classify" in p.PHASES
     assert "analyze" in p.PHASES
-    assert {"classify", "analyze"} <= p.NOTEBOOK_ONLY_PHASES
+    assert p.NOTEBOOK_ONLY_PHASES == frozenset({"classify"})
+    assert p.snakemake_module("analyze") == "mozzarellm"
     assert p.NOTEBOOK_ONLY_PHASES <= set(p.PHASE_ORDER)
     # notebook map is 1:1 with the pipeline.
     assert p.PHASE_NOTEBOOKS == dict(p.PIPELINE_PHASES)

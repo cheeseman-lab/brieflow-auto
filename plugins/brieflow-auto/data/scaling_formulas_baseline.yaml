@@ -98,91 +98,199 @@ rules:
   extract_phenotype_cp:           {scaling: per_tile, mem_mb: 6400}
 
   # ---- phenotype aggregation ----
-  combine_phenotype_info:         {scaling: per_well_phenotype, k_mb: 3, b_mb: 0}
+  combine_phenotype_info:         {scaling: per_well_phenotype, k_mb: 5, b_mb: 1000}
   merge_phenotype:
-    # 128 GB cap was observed peak ~83 GB on the reference screen (1281 tiles). k=100,
-    # b=0 → 128 GB at the reference screen's geometry. Manual_override still wins via
-    # mem_recs layer if operator bumps further.
-    scaling: per_well_phenotype
-    k_mb: 100
-    b_mb: 0
-  eval_features:                  {scaling: per_well_phenotype, k_mb: 5, b_mb: 0}
-  eval_segmentation_phenotype:    {scaling: per_well_phenotype, k_mb: 7, b_mb: 0}
-  eval_segmentation_sbs:          {scaling: per_well_sbs, k_mb: 35, b_mb: 0}
+    # Scales with tiles x channels (columns grow linearly with channels; pandas
+    # concat holds 2-3 copies). Falls back to per_well_phenotype when channel count
+    # is not yet probed. Capped at partition node max by brieflow_resolve_resources.
+    scaling: per_well_phenotype_channels
+    k_mb: 30
+    b_mb: 4000
+    fallback: {scaling: per_well_phenotype, k_mb: 100, b_mb: 0}
+  eval_features:
+    scaling: per_well_phenotype_channels
+    k_mb: 1.2
+    b_mb: 2000
+    fallback: {scaling: per_well_phenotype, k_mb: 5, b_mb: 1000}
+  eval_segmentation_phenotype:
+    scaling: per_plate_tiles_phenotype
+    k_mb: 1.5
+    b_mb: 2000
+    fallback: {scaling: per_well_phenotype, k_mb: 7, b_mb: 0}
+  eval_segmentation_sbs:
+    scaling: per_plate_tiles_sbs
+    k_mb: 4
+    b_mb: 2000
+    fallback: {scaling: per_well_sbs, k_mb: 35, b_mb: 0}
 
   # ---- merge ----
   merge:                          {scaling: per_well_phenotype, k_mb: 15, b_mb: 1000}
-  merge_phenotype_cp:             {scaling: per_well_phenotype, k_mb: 240, b_mb: 0}
-  deduplicate_merge:              {scaling: per_well_phenotype, k_mb: 15, b_mb: 0}
-  format_merge:                   {scaling: per_well_phenotype, k_mb: 12, b_mb: 0}
+  merge_phenotype_cp:             {scaling: per_well_phenotype_channels, k_mb: 30, b_mb: 4000, fallback: {scaling: per_well_phenotype, k_mb: 240, b_mb: 0}}
+  deduplicate_merge:
+    scaling: per_phenotype_well_mb
+    k_mb: 1.0
+    b_mb: 6000
+    fallback:
+      scaling: per_well_phenotype_channels
+      k_mb: 2.5
+      b_mb: 4000
+      fallback: {scaling: per_well_phenotype, k_mb: 15, b_mb: 0}
+  format_merge:
+    scaling: per_phenotype_well_mb
+    k_mb: 1.0
+    b_mb: 6000
+    fallback:
+      scaling: per_well_phenotype_channels
+      k_mb: 2.5
+      b_mb: 4000
+      fallback: {scaling: per_well_phenotype, k_mb: 12, b_mb: 0}
   clean_merge:                    {scaling: per_well_phenotype, k_mb: 16, b_mb: 0}
-  fast_alignment:                 {scaling: per_well_phenotype, k_mb: 21, b_mb: 0}
-  fast_merge:                     {scaling: per_well_phenotype, k_mb: 6, b_mb: 0}
+  fast_alignment:                 {scaling: per_well_phenotype, k_mb: 21, b_mb: 2000}
+  fast_merge:
+    scaling: per_phenotype_well_mb
+    k_mb: 1.2
+    b_mb: 6000
+    fallback:
+      scaling: per_well_phenotype_channels
+      k_mb: 2.5
+      b_mb: 4000
+      fallback: {scaling: per_well_phenotype, k_mb: 6, b_mb: 0}
   positions_merge:
     # one job per well, ~2 GB; merge.positions_image_qc needs ~8 GB (override per screen)
     scaling: constant
     mem_mb: 2000
-  align:                          {scaling: per_well_phenotype, k_mb: 44, b_mb: 0}
-  final_merge:                    {scaling: per_well_phenotype, k_mb: 470, b_mb: 0}
-  eval_merge:                     {scaling: per_well_phenotype, k_mb: 53, b_mb: 0}
-  eval_mapping:                   {scaling: per_well_phenotype, k_mb: 47, b_mb: 0}
-  filter:                         {scaling: per_well_phenotype, k_mb: 86, b_mb: 0}
+  align:
+    # Whole-screen table per (cell_class, channel_combo); scales with total merge parquet size.
+    scaling: per_screen_merge_mb
+    k_mb: 2.0
+    b_mb: 16000
+    fallback:
+      scaling: per_well_phenotype_channels
+      k_mb: 25
+      b_mb: 8000
+      fallback: {scaling: per_well_phenotype, k_mb: 44, b_mb: 0}
+  final_merge:
+    scaling: per_phenotype_well_mb
+    k_mb: 5.0
+    b_mb: 16000
+    fallback: {scaling: per_well_phenotype, k_mb: 470, b_mb: 0}
+  eval_merge:
+    scaling: per_phenotype_well_mb
+    k_mb: 1.5
+    b_mb: 8000
+    fallback: {scaling: per_well_phenotype, k_mb: 53, b_mb: 0}
+  eval_mapping:
+    scaling: per_plate_tiles_sbs
+    k_mb: 25
+    b_mb: 8000
+    fallback: {scaling: per_well_phenotype, k_mb: 47, b_mb: 0}
+  filter:
+    scaling: per_merge_well_mb
+    k_mb: 3.5
+    b_mb: 16000
+    fallback:
+      scaling: per_well_phenotype_channels
+      k_mb: 25
+      b_mb: 8000
+      fallback: {scaling: per_well_phenotype, k_mb: 86, b_mb: 0}
 
   # ---- aggregate ----
   split_datasets:
-    # 160 GB cap; correlates with cells×channels in the combo. Baseline
-    # constant until per_combo cell counts are probed.
-    scaling: constant
-    mem_mb: 160200
-  aggregate:                      {scaling: constant, mem_mb: 25200}
-  clean_aggregate:                {scaling: constant, mem_mb: 4000}
-  eval_aggregate:                 {scaling: constant, mem_mb: 41300}
-  generate_feature_table:         {scaling: constant, mem_mb: 51800}
+    # Reads a full well's merge_final.parquet; scales with largest well's uncompressed footprint.
+    scaling: per_merge_well_mb
+    k_mb: 4.5
+    b_mb: 16000
+    fallback:
+      scaling: per_well_phenotype_channels
+      k_mb: 25
+      b_mb: 16000
+      fallback: {scaling: constant, mem_mb: 160200}
+  aggregate:
+    scaling: per_screen_merge_mb
+    k_mb: 1.2
+    b_mb: 16000
+    fallback: {scaling: constant, mem_mb: 25200}
+  clean_aggregate:
+    scaling: per_library_genes
+    k_mb: 1.2
+    b_mb: 4000
+    fallback: {scaling: constant, mem_mb: 4000}
+  eval_aggregate:
+    scaling: per_screen_merge_mb
+    k_mb: 1.2
+    b_mb: 16000
+    fallback: {scaling: constant, mem_mb: 41300}
+  generate_feature_table:
+    scaling: per_screen_merge_mb
+    k_mb: 2.0
+    b_mb: 16000
+    fallback: {scaling: constant, mem_mb: 51800}
   prepare_bootstrap_data:
-    # Library-size dependent. reference screen: 504 genes ≈ 48 GB. Use per_plate as
-    # rough proxy until per-library probe lands.
-    scaling: constant
-    mem_mb: 48000
+    scaling: per_screen_merge_mb
+    k_mb: 1.0
+    b_mb: 16000
+    fallback:
+      scaling: per_library_genes
+      k_mb: 12
+      b_mb: 8000
+      fallback: {scaling: constant, mem_mb: 48000}
   initiate_bootstrap:             {scaling: constant, mem_mb: 3000}
   bootstrap_gene:
-    # One job per gene since brieflow #329 (constructs simulated in-job, no null arrays held).
-    # Peak measured under the old per-gene null stacking: 6377 MB; kept until re-observed.
-    scaling: constant
-    mem_mb: 8000
-  combine_bootstrap:              {scaling: constant, mem_mb: 5200}
+    # One job per gene; scales modestly with total screen cells / library size.
+    scaling: per_library_genes
+    k_mb: 1.2
+    b_mb: 8000
+    fallback: {scaling: constant, mem_mb: 8000}
+  combine_bootstrap:
+    scaling: per_library_genes
+    k_mb: 3.0
+    b_mb: 4000
+    fallback: {scaling: constant, mem_mb: 5200}
 
   # ---- cluster ----
   phate_leiden_clustering:
-    # Library-size dependent via feature-table size. reference screen: 40 GB at
-    # ~2.1k sgRNAs. Constant proxy.
-    scaling: constant
-    mem_mb: 40000
-  benchmark_clusters:             {scaling: constant, mem_mb: 40000}
+    scaling: per_library_genes
+    k_mb: 2.0
+    b_mb: 8000
+    fallback: {scaling: constant, mem_mb: 40000}
+  benchmark_clusters:
+    scaling: per_library_genes
+    k_mb: 2.0
+    b_mb: 8000
+    fallback: {scaling: constant, mem_mb: 40000}
   format_singlecell_anndata:
-    # reference screen: ~125 GB. damavand: ~350 GB/job observed — 8 concurrent jobs blew
-    # past 2.8 TB at --cores 288 on 2026-06-13 (the resolver wasn't reaching
-    # snakemake then; even once wired, a 125 GB cap under-counts and still
-    # over-schedules). Scales per (well, combo, channels); no calibrated
-    # formula yet, so use a conservative constant that covers the damavand
-    # observation with margin. /brieflow-tune-memory refines it down per-screen
-    # after a clean run (manual_override entries are preserved).
-    scaling: constant
-    mem_mb: 450000
+    # Whole-screen single-cell AnnData; scales with total merge footprint, capped at node max.
+    scaling: per_screen_merge_mb
+    k_mb: 2.5
+    b_mb: 32000
+    fallback: {scaling: constant, mem_mb: 450000}
   format_cluster_anndata:
-    # Builds the per-(cell_class, channel_combo) cluster anndata. Tables are
-    # small post-aggregate, but the rule was UNCOVERED — it fell back to the
-    # 3000 MB default and over-scheduled on the local backend. Conservative
-    # constant cap until a per-screen observation lands.
-    scaling: constant
-    mem_mb: 64000
+    scaling: per_library_genes
+    k_mb: 1.5
+    b_mb: 8000
+    fallback: {scaling: constant, mem_mb: 64000}
   annotate_cluster_anndata:
-    # LLM cluster annotation over the cluster anndata; sized like format_cluster_anndata
-    # until a per-screen observation lands.
-    scaling: constant
-    mem_mb: 64000
+    # LLM cluster annotation over the cluster anndata.
+    scaling: per_library_genes
+    k_mb: 1.5
+    b_mb: 8000
+    fallback: {scaling: constant, mem_mb: 64000}
   initiate_montage:               {scaling: constant, mem_mb: 1000}
-  prepare_montage_data:           {scaling: constant, mem_mb: 1500}
-  generate_montage:               {scaling: constant, mem_mb: 4700}
+  prepare_montage_data:
+    scaling: per_library_genes
+    k_mb: 3.0
+    b_mb: 4000
+    fallback: {scaling: constant, mem_mb: 1500}
+  generate_montage:               {scaling: constant, mem_mb: 8000}
 
   # ---- viz / misc ----
-  finalize_hcs_phenotype:         {scaling: constant, mem_mb: 13000}
+  finalize_hcs_sbs:
+    scaling: per_plate_tiles_sbs
+    k_mb: 35
+    b_mb: 8000
+    fallback: {scaling: constant, mem_mb: 16000}
+  finalize_hcs_phenotype:
+    scaling: per_plate_tiles_phenotype
+    k_mb: 40
+    b_mb: 16000
+    fallback: {scaling: constant, mem_mb: 32000}

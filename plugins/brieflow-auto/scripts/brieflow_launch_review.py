@@ -33,6 +33,7 @@ except Exception:  # pragma: no cover
 
 REVIEW_SCHEMA = "brieflow-launch-review/v1"
 REVIEW_JSON = "launch_review.json"
+REVIEW_APPROVED_JSON = "launch_review.approved.json"
 REVIEW_HTML = "launch_review.html"
 
 #: argv tokens the printed re-run command supplies itself (bin/brieflow-run adds
@@ -40,23 +41,34 @@ REVIEW_HTML = "launch_review.html"
 _ARGV_DROP = ("--approved", "--screen")
 
 
-# Values the runner itself writes during a run (test tiles, sweep winners, merge anchors).
-# Their rows stay in the hash, their values do not: a resumed run would otherwise need a new
-# review for its own output. Each such value is journaled when it is written.
+# Values the runner itself writes during a run (test tiles, sweep winners, merge anchors,
+# analyze view selections). Neither their values nor their initial None -> auto-probe /
+# tuned-confirmed transition changes the review hash, so relaunching with --approved after
+# a mid-run memory edit never re-triggers exit 8. Moving a row to value_source="operator"
+# still hashes its concrete value.
 RUNNER_WRITTEN_SOURCES = ("auto-probe", "tuned-confirmed")
+RUNNER_RESOLVED_BUCKETS = ("auto-probe", "agent-resolved")
+
+
+def _row_hash_token(row: dict) -> str:
+    src = row.get("value_source")
+    bucket = row.get("bucket")
+    if src in RUNNER_WRITTEN_SOURCES or (
+        bucket in RUNNER_RESOLVED_BUCKETS and src is None
+    ):
+        return "<runner-resolved>"
+    return json.dumps(row.get("value"), sort_keys=True, default=str)
 
 
 def review_hash(interview: dict, phases: list[str], backend: str, hooks: str) -> str:
     """Hash what the operator is approving: the active interview rows (operator-owned
-    values; runner-written ones by source only), the phase range, the backend and the
-    data-movement hooks."""
+    values; runner-resolved ones as a stable token across None -> auto-probe /
+    tuned-confirmed), the phase range, the backend and the data-movement hooks."""
     rows = sorted(
         (
             r.get("param_name", ""),
             r.get("notebook", ""),
-            f"<{r.get('value_source')}>"
-            if r.get("value_source") in RUNNER_WRITTEN_SOURCES
-            else json.dumps(r.get("value"), sort_keys=True, default=str),
+            _row_hash_token(r),
         )
         for r in interview.get("params", [])
         if r.get("active", True)
@@ -132,17 +144,62 @@ def write_launch_review(
     return review
 
 
+def read_prior_review(analysis_dir) -> dict | None:
+    """The full launch_review.json a PREVIOUS invocation left on disk, or None."""
+    try:
+        doc = json.loads((Path(analysis_dir) / ".brieflow" / REVIEW_JSON).read_text())
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
 def read_prior_review_hash(analysis_dir) -> str | None:
     """The review_sha256 a PREVIOUS invocation left on disk, or None when there is none.
 
     Read this BEFORE write_launch_review overwrites the file. It is the whole of the
     gate: without it, --approved would be checked against a review this same invocation
     had just written, and a virgin screen would launch unread."""
+    doc = read_prior_review(analysis_dir)
+    return doc.get("review_sha256") if doc else None
+
+
+def save_approved_review(analysis_dir, review: dict) -> Path | None:
+    """Persist a snapshot of the approved launch review so future diffs stay auditable."""
+    out = Path(analysis_dir) / ".brieflow" / REVIEW_APPROVED_JSON
     try:
-        doc = json.loads((Path(analysis_dir) / ".brieflow" / REVIEW_JSON).read_text())
-    except (OSError, ValueError):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(review, indent=2, default=str))
+        return out
+    except OSError:
         return None
-    return doc.get("review_sha256") if isinstance(doc, dict) else None
+
+
+def diff_reviews(prior: dict | None, current: dict) -> list[str]:
+    """Human-readable list of hashed fields that changed between two launch reviews."""
+    if not prior:
+        return ["no prior launch_review.json on disk"]
+    diffs: list[str] = []
+    pw = prior.get("what_will_run") or {}
+    cw = current.get("what_will_run") or {}
+    for key in ("phases", "backend", "lifecycle_hooks"):
+        if pw.get(key) != cw.get(key):
+            diffs.append(f"{key}: {pw.get(key)!r} -> {cw.get(key)!r}")
+    p_rows = {
+        (r.get("notebook", ""), r.get("param_name", "")): r
+        for r in (prior.get("interview") or [])
+    }
+    c_rows = {
+        (r.get("notebook", ""), r.get("param_name", "")): r
+        for r in (current.get("interview") or [])
+    }
+    for key in sorted(set(p_rows) | set(c_rows)):
+        pr, cr = p_rows.get(key), c_rows.get(key)
+        pt = _row_hash_token(pr) if pr else "<absent>"
+        ct = _row_hash_token(cr) if cr else "<absent>"
+        if pt != ct:
+            label = f"{key[0]}.{key[1]}" if key[0] else key[1]
+            diffs.append(f"{label}: {pt} -> {ct}")
+    return diffs
 
 
 def launch_approved(args, review: dict, prior_hash: str | None) -> bool:
@@ -196,6 +253,7 @@ def _interview_rows(interview: dict) -> list[dict]:
         {
             "param_name": r.get("param_name"),
             "notebook": r.get("notebook"),
+            "bucket": r.get("bucket"),
             "value": r.get("value"),
             "value_source": r.get("value_source"),
             "notes": r.get("notes"),

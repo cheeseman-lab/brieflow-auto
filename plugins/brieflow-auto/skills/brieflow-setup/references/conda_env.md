@@ -107,9 +107,10 @@ three issues bite, all avoided by miniforge:
 
 **Gotcha — brieflow import name:** The editable install adds
 `$BRIEFLOW_DATA_ROOT/<screen>-analysis/brieflow/workflow` to `sys.path`. The
-importable package is `lib`, not `brieflow`. Verify with:
+importable package is `lib`, not `brieflow`. On brieflow 1.5.3+, `mozzarellm`
+and `python-dotenv` are core dependencies (no separate optional extra). Verify with:
 ```python
-python -c "import lib; print('brieflow lib ok')"
+python -c "import lib, mozzarellm; print('brieflow + mozzarellm ok')"
 ```
 
 ### A4. Verify Installation

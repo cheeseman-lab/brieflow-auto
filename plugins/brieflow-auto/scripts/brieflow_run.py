@@ -506,6 +506,9 @@ def main() -> int:
                    help="Screen id for lifecycle hooks. Default: analysis dir name.")
     p.add_argument("--approved", action="store_true", dest="approved",
                    help="Proceed past the launch review (requires a matching .brieflow/launch_review.json).")
+    p.add_argument("--approve-mozzarellm", action="store_true", dest="approve_mozzarellm",
+                   help="Proceed past the mozzarellm dry-run price gate to submit flow.sh mozzarellm "
+                   "(requires a matching .brieflow/mozzarellm_price_review.json).")
     p.add_argument("--accept-qc", dest="accept_qc", default=None, choices=PHASES,
                    help="Accept this phase's failed QC gate: journal it and mark the phase done "
                    "without a rerun (needs a finished run of the phase; the launch review is "
@@ -547,11 +550,15 @@ def main() -> int:
         or args.through
         or args.only
         or args.approved
+        or args.approve_mozzarellm
         or args.lifecycle_hooks != "noop"
         or args.screen_id
     )
     if screen_only and not args.screen:
-        p.error("--from/--through/--only/--approved/--lifecycle-hooks/--screen-id require --screen")
+        p.error(
+            "--from/--through/--only/--approved/--approve-mozzarellm/"
+            "--lifecycle-hooks/--screen-id require --screen"
+        )
     if args.only and (args.from_phase or args.through):
         p.error("--only cannot be combined with --from/--through")
     if args.from_phase and args.through and PHASES.index(args.through) < PHASES.index(args.from_phase):
@@ -586,6 +593,7 @@ def main() -> int:
             ("lifecycle_hooks", "noop"),
             ("screen_id", None),
             ("approved", False),
+            ("approve_mozzarellm", False),
             ("accept_qc", None),
             ("accept_layout", False),
             ("from_phase", None),
@@ -671,6 +679,20 @@ def main() -> int:
             file=sys.stderr,
         )
 
+    # Overlay data-scaled, node-capped recommendations from brieflow_resolve_resources
+    # so fresh screens size merge/aggregate/phenotype from their geometry and upstream
+    # parquet footprints rather than static single-well baseline numbers.
+    try:
+        from brieflow_resolve_resources import resolve as _resolve_resources
+
+        resolved_mem = _resolve_resources(analysis_dir)
+        using_plugin_baseline = mem_recs_path == PLUGIN_BASELINE
+        for rule, meta in resolved_mem.items():
+            if using_plugin_baseline or rule not in mem_recs:
+                mem_recs[rule] = {"mem_mb_recommended": meta["mem_mb"]}
+    except Exception as e:
+        print(f"[brieflow_run] WARN: data-scaled resource resolution skipped: {e}", file=sys.stderr)
+
     # Slurm profile
     base_profile = args.base_profile or analysis_dir / "slurm" / "config.yaml"
     profile_dir: Path | None = None
@@ -745,6 +767,19 @@ def main() -> int:
     success, marker_logs = check_terminal_marker(
         analysis_dir, analysis_dir / "logs", terminal_module, current_flow_log=log_path
     )
+    plate_check = {"ok": True, "missing_plates": []}
+    try:
+        from brieflow_phases import verify_phase_plates
+
+        plate_check = verify_phase_plates(
+            analysis_dir,
+            terminal_module,
+            config_rel=args.config,
+            only_plate=getattr(args, "only_plate", None),
+        )
+    except Exception:
+        pass
+    plates_ok = bool(plate_check.get("ok", True))
 
     print("\n" + "=" * 60, file=sys.stderr)
     print(f"[brieflow_run] tag={tag}", file=sys.stderr)
@@ -755,6 +790,11 @@ def main() -> int:
     print(f"[brieflow_run] wall={wall / 60:.1f} min  exit={exit_code}", file=sys.stderr)
     print(f"[brieflow_run] log={log_path}", file=sys.stderr)
     print(f"[brieflow_run] terminal_marker_present={success}", file=sys.stderr)
+    if not plates_ok:
+        print(
+            f"[brieflow_run] missing_plates={plate_check.get('missing_plates')}",
+            file=sys.stderr,
+        )
     if marker_logs:
         print(
             f"[brieflow_run] marker_logs={[str(p) for p in marker_logs]}",
@@ -771,8 +811,10 @@ def main() -> int:
         "wall_minutes": round(wall / 60, 1),
         "exit_code": exit_code,
         "log_path": str(log_path),
-        "success": bool(success and exit_code == 0),
+        "success": bool(success and exit_code == 0 and plates_ok),
         "terminal_marker_present": bool(success),
+        "plates_ok": plates_ok,
+        "missing_plates": plate_check.get("missing_plates", []),
         "marker_logs": [str(p) for p in marker_logs],
     }
     # Single-line JSON so the runloop's reversed-line fallback can find it.

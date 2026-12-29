@@ -69,9 +69,9 @@ The only paths that matter for the wizard are:
 5. **aggregate** — Cell classification, filtering, dataset aggregation
 6. **cluster** — PHATE + Leiden clustering, benchmarking
 
-Plus two notebook-only phases (`NOTEBOOK_ONLY_PHASES` in `scripts/brieflow_phases.py`),
-which write config but submit no module: `classify` (between merge and aggregate) and
-`analyze` (after cluster). `PIPELINE_PHASES` in the same file is the authoritative order.
+Plus `classify` (notebook-only, `NOTEBOOK_ONLY_PHASES` in `scripts/brieflow_phases.py`,
+between merge and aggregate) and `analyze` (after cluster, which configures and price-gates
+`flow.sh mozzarellm`). `PIPELINE_PHASES` in the same file is the authoritative order.
 
 ## Running modules
 

@@ -218,11 +218,12 @@ S6  Repo setup                         git clone <repo URL> \
                                        cd brieflow
                                        uv pip install -r pyproject.toml
                                        uv pip install -e .
+                                       python -c "import lib, mozzarellm"
                                        brieflow 1.5.1+ installs Cellpose 3 and 4
                                        and StarDist here (needs git and network
-                                       for cellpose3); install nothing else for
-                                       cpsam / stardist (brieflow-notebook
-                                       Step 3b covers older screens).
+                                       for cellpose3); brieflow 1.5.3+ includes
+                                       mozzarellm and python-dotenv as core
+                                       dependencies (no separate extra install).
 S7  Stage screen.yaml                  The operator writes screen.yaml; setup
                                        stages it and never authors it:
                                          brieflow_screen_yaml.py find
@@ -251,7 +252,14 @@ S7  Stage screen.yaml                  The operator writes screen.yaml; setup
                                        co-located analysis.md, NOT screen.yaml.
 S8  Sanity check + handoff             brieflow_screen_yaml.py check exits 0
                                        barcode/design table in analysis/config/
-                                       env activates
+                                       env activates (`import lib, mozzarellm`)
+                                       analysis/.env initialized (mode 0600,
+                                         git-ignored) via
+                                         `scripts/brieflow_env_file.py init
+                                           --analysis-dir analysis` and provider
+                                         API key checked without printing it via
+                                         `scripts/brieflow_env_file.py check
+                                           --analysis-dir analysis`
                                        /data/<screen>/ tree validated +
                                          reshaped to canonical
                                          (brieflow_validate_tree.py — see below)
@@ -374,9 +382,13 @@ Briefly:
 4. Stage the operator's `screen.yaml` as in S7 (`brieflow_screen_yaml.py find` / `stage`;
    stop on `check` if none is filled in), then set the on-prem `input_*_dir` paths
 5. Establish compute backend + base slurm profile (see below)
-6. Turn on run records (see below)
-7. Sanity check
-8. Exit to router → brieflow-run
+6. Initialize `analysis/.env` (mode 0600, git-ignored) for mozzarellm via
+   `scripts/brieflow_env_file.py init --analysis-dir <analysis>` and confirm the
+   provider API key is valid (never print keys) via
+   `scripts/brieflow_env_file.py check --analysis-dir <analysis>`
+7. Turn on run records (see below)
+8. Sanity check
+9. Exit to router → brieflow-run
 
 ### Compute backend + base slurm profile (step 5)
 

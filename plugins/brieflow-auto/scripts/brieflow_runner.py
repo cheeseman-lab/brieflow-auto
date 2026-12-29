@@ -145,9 +145,20 @@ try:
 except Exception:  # pragma: no cover
     get_hooks = None  # type: ignore[assignment]
 
-from brieflow_phases import NOTEBOOK_ONLY_PHASES, PHASE_NOTEBOOKS, PHASES, phase_notebook  # noqa: E402
+from brieflow_phases import (  # noqa: E402
+    NOTEBOOK_ONLY_PHASES,
+    PHASE_NOTEBOOKS,
+    PHASES,
+    phase_notebook,
+    verify_phase_plates,
+)
 from brieflow_screen_yaml import check as screen_yaml_check  # noqa: E402
 from brieflow_validate_tree import validate_screen_inputs  # noqa: E402
+
+try:
+    from brieflow_env_file import check_api_key  # noqa: E402
+except Exception:  # pragma: no cover
+    check_api_key = None  # type: ignore[assignment]
 
 try:
     import brieflow_qc as _qc  # noqa: E402
@@ -178,8 +189,11 @@ except Exception:  # pragma: no cover
 try:
     import brieflow_launch_review as _launch_review  # noqa: E402
     from brieflow_launch_review import (  # noqa: E402
+        diff_reviews,
         launch_approved,
+        read_prior_review,
         read_prior_review_hash,
+        save_approved_review,
         write_launch_review,
     )
 except Exception as e:  # pragma: no cover
@@ -189,14 +203,18 @@ except Exception as e:  # pragma: no cover
         file=sys.stderr,
     )
     _launch_review = None  # type: ignore[assignment]
+    diff_reviews = None  # type: ignore[assignment]
     launch_approved = None  # type: ignore[assignment]
+    read_prior_review = None  # type: ignore[assignment]
     read_prior_review_hash = None  # type: ignore[assignment]
+    save_approved_review = None  # type: ignore[assignment]
     write_launch_review = None  # type: ignore[assignment]
 
 try:
-    from brieflow_compute import probe_compute  # noqa: E402
+    from brieflow_compute import probe_compute, probe_partition_max_mem_mb  # noqa: E402
 except Exception:  # pragma: no cover
     probe_compute = None  # type: ignore[assignment]
+    probe_partition_max_mem_mb = None  # type: ignore[assignment]
 
 try:
     from brieflow_sweep_alloc import allocation_needed, in_allocation  # noqa: E402
@@ -1093,61 +1111,310 @@ def notify_selftest(analysis_dir: Path | str, tag: str) -> str:
     return verdict
 
 
+def _read_geometry_file(analysis_dir: Path | str) -> dict:
+    p = Path(analysis_dir) / ".brieflow" / "geometry.json"
+    try:
+        return json.loads(p.read_text()) if p.exists() else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def notebook_timeout_s(
+    phase: str, geometry: dict | None = None, lab: dict | None = None
+) -> int:
+    """Scaling wall-time timeout (seconds) for running a phase notebook.
+
+    Honors ``BRIEFLOW_NOTEBOOK_TIMEOUT_S`` when set; otherwise scales with
+    screen size from geometry so large screens (e.g. genome-wide cluster or
+    aggregate notebooks) are never killed at a fixed 3,600 s ceiling.
+    """
+    env_override = (os.environ.get("BRIEFLOW_NOTEBOOK_TIMEOUT_S") or "").strip()
+    if env_override:
+        try:
+            val = int(env_override)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    cfg = (lab or {}).get("notebook_exec") or {}
+    base = int(cfg.get("base_timeout_s", 3600))
+    cap = int(cfg.get("max_timeout_s", 43200))
+    geo = geometry or {}
+    scaled = base
+    if phase == "cluster":
+        n_genes = geo.get("library_n_genes") or 0
+        if n_genes:
+            scaled = max(base, int(base * (float(n_genes) / 2500.0)))
+    elif phase == "analyze":
+        n_genes = geo.get("library_n_genes") or 0
+        if n_genes:
+            scaled = max(base, int(base * (float(n_genes) / 5000.0)))
+    elif phase in ("aggregate", "merge"):
+        well_mb = geo.get("max_merge_well_mb") or geo.get("max_phenotype_well_mb") or 0
+        if well_mb:
+            scaled = max(base, int(base * (float(well_mb) / 4000.0)))
+        else:
+            tiles = geo.get("n_tiles_per_well_phenotype") or 0
+            if tiles:
+                scaled = max(base, int(base * (float(tiles) / 1000.0)))
+    return min(max(scaled, base), cap)
+
+
+def notebook_mem_gb(
+    phase: str,
+    geometry: dict | None = None,
+    lab: dict | None = None,
+    node_max_mem_mb: int | None = None,
+) -> int:
+    """Compute Slurm allocation memory (GB) for a phase notebook, capped at node size."""
+    import math
+
+    cfg = (lab or {}).get("notebook_exec") or {}
+    floor_gb = int(cfg.get("min_mem_gb", 32))
+    geo = geometry or {}
+    mem = floor_gb
+    if phase == "aggregate":
+        well_mb = geo.get("max_merge_well_mb") or 0
+        if well_mb:
+            # Loads up to two test wells in pandas/polars.
+            mem = max(64, int(math.ceil((float(well_mb) * 6.0) / 1024.0)))
+        else:
+            mem = max(floor_gb, 64)
+    elif phase == "merge":
+        well_mb = geo.get("max_phenotype_well_mb") or 0
+        if well_mb:
+            mem = max(floor_gb, int(math.ceil((float(well_mb) * 4.0) / 1024.0)))
+    elif phase in ("cluster", "analyze"):
+        n_genes = geo.get("library_n_genes") or 0
+        mem = max(64, int(math.ceil(float(n_genes) / 250.0))) if n_genes else max(floor_gb, 64)
+    if node_max_mem_mb and node_max_mem_mb > 0:
+        mem = min(mem, max(1, int(node_max_mem_mb // 1024)))
+    return mem
+
+
+def _format_slurm_time(seconds: int) -> str:
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def _notebook_srun_command(
+    analysis_dir: Path,
+    phase: str,
+    inner_cmd: str,
+    *,
+    timeout_s: int,
+    geometry: dict | None,
+    lab: dict | None,
+) -> list[str] | None:
+    """Build an srun wrapper for running a phase notebook on a Slurm compute node.
+
+    Returns None if no Slurm partition is configured in slurm/config.yaml.
+    """
+    profile_path = Path(analysis_dir) / "slurm" / "config.yaml"
+    profile: dict = {}
+    if profile_path.is_file():
+        try:
+            profile = (yaml.safe_load(profile_path.read_text()) or {}).get(
+                "default-resources"
+            ) or {}
+        except (OSError, yaml.YAMLError):
+            profile = {}
+    partition = profile.get("slurm_partition")
+    if not partition:
+        return None
+    account = profile.get("slurm_account")
+    node_max = (
+        probe_partition_max_mem_mb(str(partition))
+        if probe_partition_max_mem_mb is not None
+        else None
+    )
+    cfg = (lab or {}).get("notebook_exec") or {}
+    cpus = int(cfg.get("cpus", 4))
+    mem_gb = notebook_mem_gb(phase, geometry=geometry, lab=lab, node_max_mem_mb=node_max)
+    # Give Slurm a small buffer above the Python timeout so TimeoutExpired fires cleanly.
+    slurm_time = _format_slurm_time(timeout_s + 300)
+    cmd = [
+        "srun",
+        f"--job-name=brieflow_nb_{phase}",
+        f"--partition={partition}",
+        f"--cpus-per-task={cpus}",
+        f"--mem={mem_gb}G",
+        f"--time={slurm_time}",
+    ]
+    if account:
+        cmd.append(f"--account={account}")
+    cmd.extend(["bash", "-lc", inner_cmd])
+    return cmd
+
+
+def _call_run_phase_notebook(
+    analysis_dir: Path,
+    phase: str,
+    conda_env: str,
+    *,
+    backend: str | None = None,
+    geometry: dict | None = None,
+    lab: dict | None = None,
+) -> dict:
+    """Invoke run_phase_notebook passing Slurm/geometry/lab kwargs when accepted
+    (keeps backward compatibility with 3-arg test stubs)."""
+    import inspect
+
+    try:
+        sig = inspect.signature(run_phase_notebook)
+        has_kw = "backend" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        has_kw = False
+    if has_kw:
+        return run_phase_notebook(
+            analysis_dir,
+            phase,
+            conda_env,
+            backend=backend,
+            geometry=geometry,
+            lab=lab,
+        )
+    return run_phase_notebook(analysis_dir, phase, conda_env)
+
+
 def run_phase_notebook(
     analysis_dir: Path,
     phase: str,
     conda_env: str,
-    timeout_s: int = 3600,
+    timeout_s: int | None = None,
+    *,
+    backend: str | None = None,
+    geometry: dict | None = None,
+    lab: dict | None = None,
 ) -> dict:
     """Run the phase notebook as a plain Python script to flush config to disk.
 
+    When ``backend == "slurm"`` and the runner is not already inside a Slurm
+    allocation, executes on a compute node via ``srun`` (never on the head node)
+    with data-scaled memory and timeout.
+
     Returns:
-        {"ok": bool, "returncode": int, "log": Path}
+        {"ok": bool, "returncode": int, "log": Path, "timed_out": bool, "timeout_s": int}
     """
-    nb_path = phase_notebook(analysis_dir, phase)
-    log_dir = Path(analysis_dir) / ".brieflow"
+    import shlex
+
+    ad = Path(analysis_dir)
+    nb_path = phase_notebook(ad, phase)
+    log_dir = ad / ".brieflow"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{phase}.notebook.log"
 
-    cmd = f'eval "$(conda shell.bash hook)" && conda activate {conda_env} && python {nb_path}'
+    geo = geometry if geometry is not None else _read_geometry_file(ad)
+    effective_timeout = (
+        int(timeout_s) if timeout_s is not None else notebook_timeout_s(phase, geo, lab)
+    )
+    inner_cmd = (
+        "export PYTHONNOUSERSITE=1 MPLBACKEND=Agg && "
+        f'eval "$(conda shell.bash hook)" && conda activate {shlex.quote(conda_env)} && '
+        f"python -u {shlex.quote(str(nb_path))}"
+    )
+
+    nb_cfg = (lab or {}).get("notebook_exec") or {}
+    use_alloc = bool(nb_cfg.get("run_in_allocation", True)) and allocation_needed(backend)
+    exec_cmd: list[str] | None = None
+    if use_alloc:
+        exec_cmd = _notebook_srun_command(
+            ad,
+            phase,
+            inner_cmd,
+            timeout_s=effective_timeout,
+            geometry=geo,
+            lab=lab,
+        )
+    if exec_cmd is None:
+        exec_cmd = ["bash", "-lc", inner_cmd]
+
     try:
         with open(log_path, "w") as log_fh:
             result = subprocess.run(
-                ["bash", "-lc", cmd],
-                cwd=str(analysis_dir),
+                exec_cmd,
+                cwd=str(ad),
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
-                timeout=timeout_s,
+                timeout=effective_timeout,
             )
         ok = result.returncode == 0
+        if not ok:
+            try:
+                with open(log_path, "a") as log_fh:
+                    log_fh.write(
+                        f"\n[brieflow_runner] {phase} notebook exited with code "
+                        f"{result.returncode}\n"
+                    )
+            except OSError:
+                pass
         # Best-effort HTML export (do not fail the phase on export error)
         if ok:
             try:
                 html_path = log_dir / f"{phase}.final.html"
                 html_cmd = (
-                    f'eval "$(conda shell.bash hook)" && conda activate {conda_env} && '
-                    f"marimo export html-wasm {nb_path} --output {html_path}"
+                    f'eval "$(conda shell.bash hook)" && conda activate {shlex.quote(conda_env)} && '
+                    f"marimo export html-wasm {shlex.quote(str(nb_path))} --output {shlex.quote(str(html_path))}"
                 )
                 subprocess.run(
                     ["bash", "-lc", html_cmd],
-                    cwd=str(analysis_dir),
+                    cwd=str(ad),
                     capture_output=True,
                     timeout=300,
                 )
             except Exception:
                 pass
-        return {"ok": ok, "returncode": result.returncode, "log": log_path}
+        return {
+            "ok": ok,
+            "returncode": result.returncode,
+            "log": log_path,
+            "timed_out": False,
+            "timeout_s": effective_timeout,
+        }
     except subprocess.TimeoutExpired:
-        return {"ok": False, "returncode": -1, "log": log_path}
+        try:
+            with open(log_path, "a") as log_fh:
+                log_fh.write(
+                    f"\n[brieflow_runner] TimeoutExpired: {phase} notebook exceeded "
+                    f"{effective_timeout}s limit\n"
+                )
+        except OSError:
+            pass
+        return {
+            "ok": False,
+            "returncode": -1,
+            "log": log_path,
+            "timed_out": True,
+            "timeout_s": effective_timeout,
+        }
     except Exception as exc:
         try:
             log_path.write_text(f"run_phase_notebook error: {exc}\n")
         except Exception:
             pass
-        return {"ok": False, "returncode": -1, "log": log_path}
+        return {
+            "ok": False,
+            "returncode": -1,
+            "log": log_path,
+            "timed_out": False,
+            "timeout_s": effective_timeout,
+        }
 
 
-def resolve_cluster_final(analysis_dir, conda_env, lab, iv, iv_path) -> list:
+def resolve_cluster_final(
+    analysis_dir,
+    conda_env,
+    lab,
+    iv,
+    iv_path,
+    *,
+    backend: str | None = None,
+    geometry: dict | None = None,
+) -> list:
     """Resolve FINAL_LEIDEN_RESOLUTIONS for the cluster phase (agent-resolved).
 
     Runs the cluster notebook once so its TEST_LEIDEN_RESOLUTIONS sweep prints
@@ -1156,13 +1423,28 @@ def resolve_cluster_final(analysis_dir, conda_env, lab, iv, iv_path) -> list:
     the FINAL_LEIDEN_RESOLUTIONS marker, and records provenance. The caller then
     re-runs the notebook (N1) so the patched FINAL writes the cluster_combo.
 
-    The notebook stays hand-craftable — selection lives in the agent, not the
-    notebook. Returns the selected resolutions, or [] if no table was parsed.
-    NOTE: this runs the test sweep once here and again in the N1 pass; that
-    double cost is the price of keeping selection out of the notebook.
+    Refuses to select silently from a timed-out or failed notebook pass.
     """
     nb_path = phase_notebook(analysis_dir, "cluster")
-    pre = run_phase_notebook(analysis_dir, "cluster", conda_env)
+    pre = _call_run_phase_notebook(
+        Path(analysis_dir),
+        "cluster",
+        conda_env,
+        backend=backend,
+        geometry=geometry,
+        lab=lab,
+    )
+    if not pre.get("ok", True):
+        why = (
+            f"TimeoutExpired after {pre.get('timeout_s')}s"
+            if pre.get("timed_out")
+            else f"exit code {pre.get('returncode')}"
+        )
+        print(
+            f"cluster: test-resolution notebook pass failed ({why}); "
+            f"refusing to select from truncated output — see {pre.get('log')}"
+        )
+        return []
     log = pre.get("log")
     text = Path(log).read_text() if log and Path(log).exists() else ""
     rows = parse_resolution_table(text)
@@ -1197,6 +1479,177 @@ def resolve_cluster_final(analysis_dir, conda_env, lab, iv, iv_path) -> list:
         )
         save_interview(iv, iv_path)
     return final
+
+
+def resolve_analyze_selection(analysis_dir, conda_env, lab, iv, iv_path) -> dict | None:
+    """Predefine analyze/mozzarellm views from screen.yaml + cluster outputs using
+    brieflow's own ``panel_tier_clusterings``, ``panel_tier``, and
+    ``find_optimal_resolution``. Operator-set rows are always preserved."""
+    from brieflow_resolvers import DEFAULT_ANALYZE_PANEL_TIERS, select_analyze_clusterings
+
+    ad = Path(analysis_dir)
+    nb_path = phase_notebook(ad, "analyze")
+    if not (ad / "config" / "config.yml").is_file() or not (ad / "screen.yaml").is_file():
+        return None
+    # Preserve explicit operator choices if every analyze selection row is already operator-set.
+    sel_names = ("CHANNEL_COMBO", "CELL_CLASS", "LEIDEN_RESOLUTION", "MOZZARELLM_EXTRA_CLUSTERINGS")
+    op_rows = {
+        nm: _find_iv_row(iv, nm, "analyze")
+        for nm in sel_names
+    }
+    if all(
+        r is not None and r.get("value_source") == "operator" and r.get("value") is not None
+        for r in op_rows.values()
+    ):
+        return {
+            "channel_combo": op_rows["CHANNEL_COMBO"]["value"],
+            "cell_class": op_rows["CELL_CLASS"]["value"],
+            "leiden_resolution": op_rows["LEIDEN_RESOLUTION"]["value"],
+            "extra_clusterings": op_rows["MOZZARELLM_EXTRA_CLUSTERINGS"]["value"],
+        }
+
+    az_cfg = (lab or {}).get("analyze_selection") or {}
+    tiers = tuple(az_cfg.get("panel_tiers") or DEFAULT_ANALYZE_PANEL_TIERS)
+    metric_row = _find_iv_row(iv, "RESOLUTION_METRIC", "analyze")
+    metric = (metric_row or {}).get("value") or az_cfg.get("resolution_metric") or "balanced"
+    filt_row = _find_iv_row(iv, "RESOLUTION_USE_FILTERED", "analyze")
+    use_filtered = bool((filt_row or {}).get("value", False))
+    cs = (lab or {}).get("cluster_selection") or {}
+    target = int(cs.get("target_genes_per_cluster", 20))
+    tol = int(cs.get("genes_per_cluster_tolerance", 5))
+    ideal_range = (max(1, target - tol), target + tol)
+
+    try:
+        chosen = select_analyze_clusterings(
+            ad,
+            conda_env,
+            panel_tiers=tiers,
+            metric=str(metric),
+            ideal_size_range=ideal_range,
+            use_filtered=use_filtered,
+        )
+    except Exception as e:
+        print(f"analyze: could not derive predefined clusterings ({e})")
+        return None
+
+    patches = {
+        "CHANNEL_COMBO": chosen.get("channel_combo"),
+        "CELL_CLASS": chosen.get("cell_class"),
+        "LEIDEN_RESOLUTION": chosen.get("leiden_resolution"),
+        "MOZZARELLM_EXTRA_CLUSTERINGS": chosen.get("extra_clusterings"),
+    }
+    for name, value in patches.items():
+        row = op_rows.get(name)
+        if row is not None and row.get("value_source") == "operator" and row.get("value") is not None:
+            continue
+        if value is None:
+            continue
+        if nb_path.exists():
+            try:
+                patch_marker_block_value(nb_path, name, repr(value))
+            except Exception:
+                pass
+        try:
+            record_tuned_confirmed(iv, name, value, notebook="analyze")
+        except Exception:
+            pass
+    record_decision(
+        ad,
+        kind="analyze-selection",
+        phase="analyze",
+        choice=f"{len(chosen.get('extra_clusterings') or [])} predefined view(s) at optimal resolution",
+        why=f"panel tiers {list(tiers)} via brieflow find_optimal_resolution(metric={metric!r}, ideal_size_range={ideal_range})",
+        inputs={"views": chosen.get("views") or []},
+        source="auto",
+    )
+    save_interview(iv, iv_path)
+    return chosen
+
+
+PRICE_REVIEW_JSON = "mozzarellm_price_review.json"
+_PRICE_SUMMARY_RE = re.compile(
+    r"(\d+)\s+clusters\s+over\s+(\d+)\s+clusterings,\s+estimated\s+input\s+cost\s+\$([0-9]+(?:\.[0-9]+)?)"
+)
+
+
+def parse_mozzarellm_price_estimate(log_path: Path | str | None) -> dict:
+    """Extract the dry-run cluster count and input cost estimate from analyze.notebook.log."""
+    out: dict = {"clusters": None, "clusterings": None, "est_input_cost_usd": None}
+    if not log_path or not Path(log_path).is_file():
+        return out
+    try:
+        text = Path(log_path).read_text(errors="replace")
+    except OSError:
+        return out
+    matches = _PRICE_SUMMARY_RE.findall(text)
+    if matches:
+        n_cl, n_views, cost = matches[-1]
+        out["clusters"] = int(n_cl)
+        out["clusterings"] = int(n_views)
+        out["est_input_cost_usd"] = float(cost)
+    return out
+
+
+def read_prior_price_review_hash(analysis_dir: Path | str) -> str | None:
+    p = Path(analysis_dir) / ".brieflow" / PRICE_REVIEW_JSON
+    try:
+        doc = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+    return doc.get("price_sha256") if isinstance(doc, dict) else None
+
+
+def write_mozzarellm_price_review(
+    analysis_dir: Path | str, cfg: dict, estimate: dict
+) -> dict:
+    """Write .brieflow/mozzarellm_price_review.json for operator price approval."""
+    ad = Path(analysis_dir)
+    mz = cfg.get("mozzarellm") or {}
+    combo_rel = mz.get("combo_fp") or ""
+    combo_fp = Path(combo_rel) if Path(combo_rel).is_absolute() else ad / combo_rel
+    combo_bytes = combo_fp.read_bytes() if combo_fp.is_file() else b""
+    rows: list[dict] = []
+    if combo_fp.is_file():
+        with open(combo_fp, newline="") as fh:
+            rows = list(csv.DictReader(fh, delimiter="\t"))
+    key_payload = json.dumps(
+        {
+            "combo_sha256": hashlib.sha256(combo_bytes).hexdigest(),
+            "model": mz.get("model"),
+            "mode": mz.get("mode"),
+            "mcp": mz.get("mcp"),
+            "run_name": mz.get("run_name"),
+        },
+        sort_keys=True,
+    )
+    review = {
+        "schema": "brieflow-mozzarellm-price-review/v1",
+        "written_at": datetime.now(timezone.utc).isoformat(),
+        "model": mz.get("model"),
+        "mode": mz.get("mode"),
+        "mcp": mz.get("mcp"),
+        "run_name": mz.get("run_name"),
+        "combo_fp": str(combo_rel),
+        "n_views": len(rows),
+        "views": [
+            {
+                "channel_combo": r.get("channel_combo"),
+                "cell_class": r.get("cell_class"),
+                "leiden_resolution": r.get("leiden_resolution"),
+            }
+            for r in rows
+        ],
+        "dry_run_estimate": estimate,
+        "cost_note": (
+            "Dry-run cost covers input tokens only; output tokens typically dominate "
+            "(~0.20-0.26 USD/cluster on claude-sonnet-5 with cot+mcp)."
+        ),
+        "price_sha256": hashlib.sha256(key_payload.encode()).hexdigest(),
+    }
+    out = ad / ".brieflow" / PRICE_REVIEW_JSON
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(review, indent=2))
+    return review
 
 
 def _find_iv_row(iv, param_name, notebook):
@@ -1720,10 +2173,16 @@ def run_screen(args) -> int:
     # --- Step 0: preprocess data probe (BEFORE the gap check) ---
     # Inspect the staged raw data and prefill the data-derivable preprocess rows
     # (format / organization / channel_order / ...) so they aren't flagged as
-    # operator gaps below. Rows the probe can't resolve (tiff channels, no data)
-    # stay unfilled -> surface as gaps -> operator. Best-effort; never blocks.
+    # operator gaps below. Skip when preprocess is already done so mid-run
+    # relaunches (e.g. after a memory edit) do not spend minutes re-scanning raw
+    # data on NFS. Best-effort; never blocks.
     iv_path = analysis_dir / ".brieflow" / "interview.json"
-    if probe_preprocess and apply_preprocess_probe and iv_path.exists():
+    if (
+        probe_preprocess
+        and apply_preprocess_probe
+        and iv_path.exists()
+        and not phase_done(analysis_dir, "preprocess")
+    ):
         try:
             screen_yaml = analysis_dir / "screen.yaml"
             screen = yaml.safe_load(screen_yaml.read_text()) if screen_yaml.exists() else {}
@@ -1833,6 +2292,7 @@ def run_screen(args) -> int:
         iv_now = load_interview(iv_path) if iv_path.exists() else {"params": []}
         # Read what a PREVIOUS invocation wrote before overwriting it — that file is
         # the only evidence the operator has seen this run's parameters.
+        prior_review = read_prior_review(analysis_dir) if read_prior_review else None
         prior_hash = read_prior_review_hash(analysis_dir)
         review = write_launch_review(
             analysis_dir,
@@ -1848,14 +2308,21 @@ def run_screen(args) -> int:
             gaps=[],
         )
         if not launch_approved(args, review, prior_hash):
+            diff_note = ""
+            if getattr(args, "approved", False) and diff_reviews:
+                diffs = diff_reviews(prior_review, review)
+                if diffs:
+                    diff_note = " (changed since prior review: " + "; ".join(diffs[:8]) + ")"
             notify(
                 analysis_dir,
                 tag,
-                f"LAUNCH REVIEW written: {analysis_dir / '.brieflow' / 'launch_review.html'} "
-                f"— re-run with --approved to start",
+                f"LAUNCH REVIEW written: {analysis_dir / '.brieflow' / 'launch_review.html'}"
+                f"{diff_note} — re-run with --approved to start",
                 priority="action_needed",
             )
             return _RC_AWAITING_LAUNCH
+        if save_approved_review:
+            save_approved_review(analysis_dir, review)
         record_decision(
             analysis_dir,
             kind="launch-approved",
@@ -2057,6 +2524,7 @@ def _run_phase_range(
     """
     last_phase = phases[-1]
     bound_source = range_bound_source(args)
+    analyze_skipped = False
 
     for i, phase in enumerate(phases):
         if phase_done(analysis_dir, phase):
@@ -2078,6 +2546,29 @@ def _run_phase_range(
                 source="auto",
             )
             notify(analysis_dir, tag, "phase classify: RUN_CLASSIFY is off — skipped")
+            continue
+
+        # Explicit opt-out for analyze / mozzarellm: never mark analyze complete or
+        # claim full completion when cluster annotation was skipped.
+        if (
+            phase == "analyze"
+            and (_find_iv_row(iv, "RUN_ANALYZE", "analyze") or {}).get("value") is False
+        ):
+            analyze_skipped = True
+            record_decision(
+                analysis_dir,
+                kind="skip-phase",
+                phase=phase,
+                choice="analyze/mozzarellm skipped",
+                why="RUN_ANALYZE explicitly set to False; cluster annotation not run",
+                source="operator",
+            )
+            notify(
+                analysis_dir,
+                tag,
+                "phase analyze: RUN_ANALYZE is False — cluster annotation skipped (not marked complete)",
+                priority="warning",
+            )
             continue
 
         # Disk check for this phase
@@ -2111,6 +2602,26 @@ def _run_phase_range(
         # resolve_phase(phase, ctx); ctx injects the runner's helpers so resolvers
         # stays cycle-free and these stay test-patchable via the runner module.
         nb_path = phase_notebook(analysis_dir, phase)
+        cur_geom = _read_geometry_file(analysis_dir)
+        import inspect as _inspect
+
+        try:
+            _rcf_sig = _inspect.signature(resolve_cluster_final)
+        except (TypeError, ValueError):
+            _rcf_sig = None
+        if _rcf_sig is not None and "backend" in _rcf_sig.parameters:
+            _resolve_cluster = lambda ad, env, lb, iv_, ivp: resolve_cluster_final(  # noqa: E731
+                ad,
+                env,
+                lb,
+                iv_,
+                ivp,
+                backend=getattr(args, "backend", None),
+                geometry=cur_geom,
+            )
+        else:
+            _resolve_cluster = resolve_cluster_final
+
         ctx = {
             "analysis_dir": analysis_dir,
             "conda_env": conda_env,
@@ -2133,7 +2644,8 @@ def _run_phase_range(
             "sweep_evidence": sweep_evidence,
             "record_tuned_confirmed": record_tuned_confirmed,
             "save_interview": save_interview,
-            "resolve_cluster_final": resolve_cluster_final,
+            "resolve_cluster_final": _resolve_cluster,
+            "resolve_analyze_selection": resolve_analyze_selection,
             "resolve_merge_initial_sbs_tiles": resolve_merge_initial_sbs_tiles,
             "resolve_merge_approach": resolve_merge_approach,
             "resolve_merge_det_range": resolve_merge_det_range,
@@ -2158,9 +2670,21 @@ def _run_phase_range(
             return _RC_TEMPLATE_GAP
 
         # N1: run the configured notebook to flush config/config.yml to disk
-        nb_result = run_phase_notebook(analysis_dir, phase, conda_env)
+        nb_result = _call_run_phase_notebook(
+            analysis_dir,
+            phase,
+            conda_env,
+            backend=getattr(args, "backend", None),
+            geometry=cur_geom,
+            lab=lab,
+        )
         if not nb_result["ok"]:
-            msg = f"{phase}: notebook run failed (config not written) — see {nb_result['log']}"
+            why = (
+                f"timed out after {nb_result.get('timeout_s')}s"
+                if nb_result.get("timed_out")
+                else f"exit code {nb_result.get('returncode')}"
+            )
+            msg = f"{phase}: notebook run failed ({why}; config not written) — see {nb_result['log']}"
             notify(analysis_dir, tag, msg, priority="action_needed")
             set_paused(analysis_dir, phase, "notebook_run_failed")
             return _RC_NOTEBOOK_FAIL
@@ -2174,6 +2698,119 @@ def _run_phase_range(
                 analysis_dir,
                 tag,
                 f"phase {phase}: config written (notebook-only, nothing to run) — "
+                f"{i + 1}/{len(phases)} phases complete",
+                priority="progress",
+            )
+            if phase == last_phase and last_phase != PHASES[-1]:
+                notify(
+                    analysis_dir,
+                    tag,
+                    f"STOPPING AFTER {phase} ({bound_source}) — "
+                    f"{len(PHASES) - PHASES.index(phase) - 1} later phase(s) not run",
+                    priority="action_needed",
+                )
+                return 0
+            continue
+
+        # analyze configures the billable mozzarellm stage: verify clusterings were
+        # selected, stop for price approval, verify analysis/.env key, then run
+        # flow.sh mozzarellm and verify outputs before marking complete.
+        if phase == "analyze":
+            cfg_file = analysis_dir / args.config
+            cfg_doc = {}
+            if cfg_file.is_file():
+                try:
+                    cfg_doc = yaml.safe_load(cfg_file.read_text()) or {}
+                except (OSError, yaml.YAMLError):
+                    cfg_doc = {}
+            mz = cfg_doc.get("mozzarellm") or {}
+            combo_rel = mz.get("combo_fp")
+            combo_fp = (
+                (Path(combo_rel) if Path(combo_rel).is_absolute() else analysis_dir / combo_rel)
+                if combo_rel
+                else None
+            )
+            has_rows = False
+            if combo_fp and combo_fp.is_file():
+                with open(combo_fp, newline="") as fh:
+                    has_rows = any(csv.DictReader(fh, delimiter="\t"))
+            if not combo_rel or not has_rows:
+                msg = (
+                    "analyze: no clusterings selected for mozzarellm "
+                    "(config/mozzarellm_combo.tsv missing or empty) — annotation did not run. "
+                    "Set RUN_ANALYZE=False to skip explicitly, or fix cluster selection and rerun."
+                )
+                notify(analysis_dir, tag, msg, priority="action_needed")
+                set_paused(analysis_dir, phase, "mozzarellm_not_configured")
+                return _RC_NOTEBOOK_FAIL
+
+            prior_price_sha = read_prior_price_review_hash(analysis_dir)
+            est = parse_mozzarellm_price_estimate(nb_result.get("log"))
+            price_review = write_mozzarellm_price_review(analysis_dir, cfg_doc, est)
+            approved_mz = (
+                bool(getattr(args, "approve_mozzarellm", False))
+                and prior_price_sha == price_review["price_sha256"]
+            )
+            if not approved_mz:
+                cost_str = (
+                    f"{est['clusters']} clusters over {est['clusterings']} view(s), "
+                    f"estimated input cost ${est['est_input_cost_usd']:.2f} "
+                    "(output tokens typically dominate total spend)"
+                    if est.get("est_input_cost_usd") is not None
+                    else f"{price_review['n_views']} view(s) queued (see {nb_result['log']} for dry run)"
+                )
+                msg = (
+                    f"MOZZARELLM PRICE GATE: {cost_str} | model={mz.get('model')} | "
+                    f"review: {analysis_dir / '.brieflow' / PRICE_REVIEW_JSON} — "
+                    "re-run with --approve-mozzarellm --approved to submit flow.sh mozzarellm"
+                )
+                notify(analysis_dir, tag, msg, priority="action_needed")
+                set_paused(analysis_dir, phase, "awaiting_mozzarellm_price_approval")
+                return _RC_AWAITING_LAUNCH
+
+            if check_api_key is not None:
+                key_status = check_api_key(analysis_dir, model=mz.get("model"))
+                if not key_status["ok"]:
+                    msg = (
+                        f"analyze: {key_status['reason']} — set {key_status['env_var']} in "
+                        f"{analysis_dir / '.env'} (mode 0600, git-ignored) and rerun"
+                    )
+                    notify(analysis_dir, tag, msg, priority="action_needed")
+                    set_paused(analysis_dir, phase, "missing_api_key")
+                    return _RC_TEMPLATE_GAP
+
+            record_decision(
+                analysis_dir,
+                kind="mozzarellm-approved",
+                phase="analyze",
+                choice=f"submit flow.sh mozzarellm ({price_review['n_views']} view(s))",
+                why="operator passed --approve-mozzarellm against matching price review",
+                inputs={"price_sha256": price_review["price_sha256"], "estimate": est},
+                source="operator",
+            )
+            ptag = phase_tag(tag, i, ["mozzarellm"])
+            notes = f"runner phase {i + 1}/{len(phases)}: analyze (mozzarellm)"
+            rc = run_one_phase(args, ["mozzarellm"], ptag, notes)
+            if rc != 0:
+                msg = f"analyze: flow.sh mozzarellm failed (rc={rc})"
+                notify(analysis_dir, tag, msg, priority="action_needed")
+                set_paused(analysis_dir, phase, msg)
+                return _RC_RUN_FAIL
+            mz_check = verify_phase_plates(analysis_dir, "mozzarellm", config_rel=args.config)
+            if not mz_check.get("ok", True):
+                msg = (
+                    f"analyze: mozzarellm outputs missing for view(s): "
+                    f"{', '.join(mz_check.get('missing_plates') or [])}"
+                )
+                notify(analysis_dir, tag, msg, priority="action_needed")
+                set_paused(analysis_dir, phase, msg)
+                return _RC_RUN_FAIL
+            write_phase_marker(analysis_dir, phase, tag, args.config)
+            mark_phase_done(analysis_dir, phase)
+            notify(
+                analysis_dir,
+                tag,
+                f"phase analyze: PASS (mozzarellm annotated {price_review['n_views']} view(s)) — "
                 f"{i + 1}/{len(phases)} phases complete",
                 priority="progress",
             )
@@ -2322,6 +2959,16 @@ def _run_phase_range(
                     notify(analysis_dir, tag, msg, priority="action_needed")
                     set_paused(analysis_dir, phase, msg)
                     return _RC_RUN_FAIL
+            plate_check = verify_phase_plates(analysis_dir, phase, config_rel=args.config)
+            if not plate_check.get("ok", True):
+                missing_str = ", ".join(str(p) for p in plate_check.get("missing_plates") or [])
+                msg = (
+                    f"{phase}: refusing to declare PASS — expected outputs are missing for "
+                    f"plate(s): {missing_str} ({plate_check.get('missing_details')})"
+                )
+                notify(analysis_dir, tag, msg, priority="action_needed")
+                set_paused(analysis_dir, phase, msg)
+                return _RC_RUN_FAIL
             write_phase_marker(analysis_dir, phase, tag, args.config)
 
         # QC gate
@@ -2377,11 +3024,17 @@ def _run_phase_range(
             return 0
 
     review = qc_review_note(analysis_dir)
+    if analyze_skipped:
+        final_msg = (
+            "PIPELINE COMPLETE THROUGH CLUSTER — analyze/mozzarellm annotation was SKIPPED "
+            "(RUN_ANALYZE=False)"
+        )
+    else:
+        final_msg = "ALL PHASES COMPLETE — run complete, review results"
     notify(
         analysis_dir,
         tag,
-        "ALL PHASES COMPLETE — run complete, review results"
-        + (f" | QC to review: {review}" if review else ""),
+        final_msg + (f" | QC to review: {review}" if review else ""),
         priority="action_needed",
     )
     return 0

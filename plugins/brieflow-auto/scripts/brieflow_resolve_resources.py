@@ -58,18 +58,25 @@ SCALING_DIM_FIELD: dict[str, str | None] = {
     "per_tile": None,  # N = 1
     "per_well_sbs": "n_tiles_per_well_sbs",
     "per_well_phenotype": "n_tiles_per_well_phenotype",
+    "per_well_phenotype_channels": "well_phenotype_tile_channels",
     "per_well_per_cycle_sbs": "n_tiles_per_well_per_cycle_sbs",
     "per_well_per_round_phenotype": "n_tiles_per_well_per_round_phenotype",
     "per_well_per_combo": "n_channel_combos",
     "per_perturbation": "sgRNAs_per_gene_max",
     "per_plate": "n_plates",
+    "per_plate_tiles_sbs": "n_tiles_per_plate_sbs",
+    "per_plate_tiles_phenotype": "n_tiles_per_plate_phenotype",
+    "per_phenotype_well_mb": "max_phenotype_well_mb",
+    "per_merge_well_mb": "max_merge_well_mb",
+    "per_screen_merge_mb": "total_merge_mb",
+    "per_library_genes": "library_n_genes",
 }
 
 
 VALID_SCALINGS = set(SCALING_DIM_FIELD.keys())
 
 
-def scaling_dim(scaling: str, geometry: dict) -> int | None:
+def scaling_dim(scaling: str, geometry: dict) -> float | None:
     """Return N for a scaling label given geometry, or None if unresolvable.
 
     `constant` → returns None (caller skips N×k+b path).
@@ -87,7 +94,7 @@ def scaling_dim(scaling: str, geometry: dict) -> int | None:
     if val is None:
         return None
     try:
-        n = int(val)
+        n = float(val)
     except (TypeError, ValueError):
         return None
     return n if n > 0 else None
@@ -99,7 +106,11 @@ def scaling_dim(scaling: str, geometry: dict) -> int | None:
 
 
 def evaluate_formula(entry: dict, geometry: dict) -> int | None:
-    """Return resolved mem_mb for one rule entry, or None if unresolvable."""
+    """Return resolved mem_mb for one rule entry, or None if unresolvable.
+
+    Supports an optional ``fallback`` sub-entry when the primary scaling's data
+    dimension is not available yet (e.g. parquet sizes before upstream finishes).
+    """
     scaling = entry.get("scaling")
     if scaling not in VALID_SCALINGS:
         return None
@@ -114,6 +125,9 @@ def evaluate_formula(entry: dict, geometry: dict) -> int | None:
 
     n = scaling_dim(scaling, geometry)
     if n is None:
+        fb = entry.get("fallback")
+        if isinstance(fb, dict):
+            return evaluate_formula(fb, geometry)
         return None
     ref = entry.get("sample_fraction_ref")
     fraction = geometry.get("sample_fraction")
@@ -212,12 +226,37 @@ def load_slurm_floor(analysis_dir: Path) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
-def resolve(analysis_dir: Path) -> dict[str, dict]:
+def _partition_max_mem_mb(analysis_dir: Path) -> int | None:
+    """Max allocatable node memory (MB) on the Slurm partition named in slurm/config.yaml."""
+    p = analysis_dir / "slurm" / "config.yaml"
+    if not p.exists():
+        return None
+    try:
+        cfg = yaml.safe_load(p.read_text()) or {}
+    except (yaml.YAMLError, OSError):
+        return None
+    part = (cfg.get("default-resources") or {}).get("slurm_partition")
+    if not part:
+        return None
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        from brieflow_compute import probe_partition_max_mem_mb
+
+        return probe_partition_max_mem_mb(str(part))
+    except Exception:
+        return None
+
+
+def resolve(analysis_dir: Path, *, node_max_mem_mb: int | None = None) -> dict[str, dict]:
     """Resolve mem_mb for every rule reachable from the layered config.
 
     Returns {rule: {mem_mb, source}} where source is one of:
       manual_override | observation | formula | slurm_floor
     Rules not mentioned in any layer are omitted (snakemake default applies).
+    Every resolved mem_mb is capped at the cluster partition's largest node size
+    (``node_max_mem_mb``, auto-probed via sinfo when slurm/config.yaml names a
+    partition) so jobs never request more RAM than any node can supply.
     """
     mem_recs = load_mem_recs(analysis_dir)
     formulas_data = load_formulas(analysis_dir)
@@ -226,6 +265,7 @@ def resolve(analysis_dir: Path) -> dict[str, dict]:
     if fraction:
         geometry = {**geometry, "sample_fraction": fraction}
     floor = load_slurm_floor(analysis_dir)
+    cap_mb = node_max_mem_mb if node_max_mem_mb is not None else _partition_max_mem_mb(analysis_dir)
 
     formula_rules = formulas_data.get("rules") or {}
 
@@ -267,20 +307,28 @@ def resolve(analysis_dir: Path) -> dict[str, dict]:
 
         # Layer 4: nothing — snakemake default applies.
 
+    if cap_mb and cap_mb > 0:
+        for meta in resolved.values():
+            if meta["mem_mb"] > cap_mb:
+                meta["uncapped_mem_mb"] = meta["mem_mb"]
+                meta["mem_mb"] = int(cap_mb)
+                meta["capped_at_node_max"] = True
+
     return resolved
 
 
-def formula_caps(analysis_dir: Path) -> dict[str, int]:
-    """Formula-layer mem_mb per rule (geometry x baseline/override), ignoring the other layers."""
+def formula_caps(analysis_dir: Path, *, node_max_mem_mb: int | None = None) -> dict[str, int]:
+    """Formula-layer mem_mb per rule (geometry x baseline/override), capped at node size."""
     geometry = load_geometry(analysis_dir)
     fraction = load_sample_fraction(analysis_dir)
     if fraction:
         geometry = {**geometry, "sample_fraction": fraction}
+    cap_mb = node_max_mem_mb if node_max_mem_mb is not None else _partition_max_mem_mb(analysis_dir)
     caps = {}
     for rule, entry in (load_formulas(analysis_dir).get("rules") or {}).items():
         m = evaluate_formula(entry, geometry) if isinstance(entry, dict) else None
         if m:
-            caps[rule] = m
+            caps[rule] = min(m, int(cap_mb)) if cap_mb and cap_mb > 0 else m
     return caps
 
 

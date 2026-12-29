@@ -73,6 +73,34 @@ def _probe_partitions() -> tuple[list[str], str | None]:
     return partitions, default
 
 
+def probe_partition_max_mem_mb(partition: str | None = None) -> int | None:
+    """Maximum allocatable node memory (MB) on ``partition`` (or cluster-wide), with
+    2% OS headroom rounded down to 1000 MB so jobs never exceed the largest node."""
+    if not _sbatch_available():
+        return None
+    cmd = ["sinfo", "-N", "-h", "-o", "%m"]
+    if partition:
+        cmd.extend(["-p", str(partition)])
+    out = _run(cmd)
+    if out is None:
+        return None
+    mems: list[int] = []
+    for tok in out.split():
+        cleaned = tok.rstrip("+")
+        try:
+            val = int(cleaned)
+        except ValueError:
+            continue
+        if val > 0:
+            mems.append(val)
+    if not mems:
+        return None
+    raw_max = max(mems)
+    if raw_max < 4000:
+        return raw_max
+    return int((raw_max * 0.98) // 1000) * 1000
+
+
 def _probe_accounts() -> list[str]:
     """Return the invoking user's slurm accounts (deduped, order-preserved)."""
     import os
