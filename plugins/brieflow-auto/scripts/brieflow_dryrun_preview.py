@@ -33,7 +33,14 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from brieflow_phases import NOTEBOOK_ONLY_PHASES, PHASE_ORDER
+from brieflow_phases import (
+    NOTEBOOK_ONLY_PHASES,
+    PHASE_ORDER,
+    PHASE_SNAKEMAKE_MODULE,
+    snakemake_module,
+)
+
+_SNAKEMAKE_TO_PHASE: dict[str, str] = {v: k for k, v in PHASE_SNAKEMAKE_MODULE.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +157,7 @@ def load_smk_rule_phase(brieflow_dir) -> int:
         if not d.is_dir():
             continue
         for smk in d.glob("*.smk"):
-            phase = smk.stem
+            phase = _SNAKEMAKE_TO_PHASE.get(smk.stem, smk.stem)
             if phase not in PHASE_ORDER:
                 continue
             try:
@@ -178,8 +185,9 @@ def rule_phase(rule: str) -> str | None:
 
 
 def _phase_index(phase: str) -> int:
+    canonical = _SNAKEMAKE_TO_PHASE.get(phase, phase)
     try:
-        return PHASE_ORDER.index(phase)
+        return PHASE_ORDER.index(canonical)
     except ValueError:
         return 99
 
@@ -280,7 +288,7 @@ def classify(
     unrecognized: list[str] = []
     upstream_rules: list[str] = []
     aggregator_only = True
-    aggregator_rule = f"all_{terminal_module}"
+    aggregator_rule = f"all_{snakemake_module(terminal_module)}"
 
     for rule, count in pending.items():
         phase = rule_phase(rule)
@@ -394,7 +402,7 @@ def run_snakemake_dryrun(
         "--configfile",
         str(config_path),
         "--until",
-        f"all_{terminal_module}",
+        f"all_{snakemake_module(terminal_module)}",
         "--rerun-incomplete",  # a killed run leaves incomplete outputs; the real run reruns them too
     ]
     if extra_args:
@@ -529,7 +537,8 @@ def main() -> int:
     p.add_argument(
         "--terminal-module",
         required=True,
-        choices=list(PHASE_ORDER),
+        choices=list(PHASE_ORDER)
+        + sorted(set(PHASE_SNAKEMAKE_MODULE.values()) - set(PHASE_ORDER)),
         help="The phase whose all_<X> rule we want to evaluate.",
     )
     p.add_argument(
@@ -608,10 +617,11 @@ def main() -> int:
 
     extra_args = None
     if args.phase_gates:
+        smk_target = snakemake_module(args.terminal_module)
         gates = [
-            f"{ph}_rules_enabled=false"
+            f"{snakemake_module(ph)}_rules_enabled=false"
             for ph in PHASE_ORDER
-            if ph != args.terminal_module and ph not in NOTEBOOK_ONLY_PHASES
+            if snakemake_module(ph) != smk_target and ph not in NOTEBOOK_ONLY_PHASES
         ]
         if gates:
             extra_args = ["--config", *gates]

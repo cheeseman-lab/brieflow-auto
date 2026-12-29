@@ -66,12 +66,15 @@ try:
     if str(_SCRIPT_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPT_DIR))
     from brieflow_runner import run_screen  # noqa: E402
-    from brieflow_phases import PHASES  # noqa: E402
+    from brieflow_phases import PHASES, snakemake_module  # noqa: E402
 except Exception:
     def run_screen(args) -> int:  # type: ignore[misc]
         print("ERROR: brieflow_runner not available.", file=sys.stderr)
         return 1
     PHASES = []  # type: ignore[misc]
+
+    def snakemake_module(phase: str) -> str:  # type: ignore[misc]
+        return phase
 
 
 # ---------------------------------------------------------------------------
@@ -187,10 +190,11 @@ def run_flow(
             file=sys.stderr,
         )
 
+    smk_modules = [snakemake_module(m) for m in modules]
     cmd = [
         "bash",
         "flow.sh",
-        *modules,
+        *smk_modules,
         "--backend",
         backend,
         "--profile",
@@ -614,7 +618,7 @@ def main() -> int:
         print(f"ERROR: config not found at {config_full}", file=sys.stderr)
         return 2
 
-    modules = args.modules
+    modules = [snakemake_module(m) for m in args.modules]
     terminal_module = modules[-1]
     tag = args.tag or f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 

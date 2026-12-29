@@ -1192,13 +1192,6 @@ def notebook_mem_gb(
     return mem
 
 
-def _format_slurm_time(seconds: int) -> str:
-    h = seconds // 3600
-    m = (seconds % 3600) // 60
-    s = seconds % 60
-    return f"{h:02d}:{m:02d}:{s:02d}"
-
-
 def _notebook_srun_command(
     analysis_dir: Path,
     phase: str,
@@ -1233,15 +1226,15 @@ def _notebook_srun_command(
     cfg = (lab or {}).get("notebook_exec") or {}
     cpus = int(cfg.get("cpus", 4))
     mem_gb = notebook_mem_gb(phase, geometry=geometry, lab=lab, node_max_mem_mb=node_max)
-    # Give Slurm a small buffer above the Python timeout so TimeoutExpired fires cleanly.
-    slurm_time = _format_slurm_time(timeout_s + 300)
+    # Slurm enforces execution time (excluding queue wait) in whole minutes.
+    slurm_minutes = max(1, (int(timeout_s) + 59) // 60)
     cmd = [
         "srun",
         f"--job-name=brieflow_nb_{phase}",
         f"--partition={partition}",
         f"--cpus-per-task={cpus}",
         f"--mem={mem_gb}G",
-        f"--time={slurm_time}",
+        f"--time={slurm_minutes}",
     ]
     if account:
         cmd.append(f"--account={account}")
@@ -1330,8 +1323,12 @@ def run_phase_notebook(
             geometry=geo,
             lab=lab,
         )
+    used_srun = exec_cmd is not None
     if exec_cmd is None:
         exec_cmd = ["bash", "-lc", inner_cmd]
+    # Add queue headroom around srun so Slurm queue wait does not consume execution timeout.
+    queue_headroom_s = int(nb_cfg.get("queue_headroom_s", 14400)) if used_srun else 0
+    subproc_timeout = effective_timeout + queue_headroom_s
 
     try:
         with open(log_path, "w") as log_fh:
@@ -1340,11 +1337,14 @@ def run_phase_notebook(
                 cwd=str(ad),
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
-                timeout=effective_timeout,
+                timeout=subproc_timeout,
             )
         ok = result.returncode == 0
+        slurm_timed_out = False
         if not ok:
             try:
+                if used_srun and "DUE TO TIME LIMIT" in log_path.read_text(errors="replace"):
+                    slurm_timed_out = True
                 with open(log_path, "a") as log_fh:
                     log_fh.write(
                         f"\n[brieflow_runner] {phase} notebook exited with code "
@@ -1372,7 +1372,7 @@ def run_phase_notebook(
             "ok": ok,
             "returncode": result.returncode,
             "log": log_path,
-            "timed_out": False,
+            "timed_out": slurm_timed_out,
             "timeout_s": effective_timeout,
         }
     except subprocess.TimeoutExpired:
@@ -1380,7 +1380,7 @@ def run_phase_notebook(
             with open(log_path, "a") as log_fh:
                 log_fh.write(
                     f"\n[brieflow_runner] TimeoutExpired: {phase} notebook exceeded "
-                    f"{effective_timeout}s limit\n"
+                    f"{subproc_timeout}s limit\n"
                 )
         except OSError:
             pass
@@ -2171,11 +2171,7 @@ def run_screen(args) -> int:
             return rc
 
     # --- Step 0: preprocess data probe (BEFORE the gap check) ---
-    # Inspect the staged raw data and prefill the data-derivable preprocess rows
-    # (format / organization / channel_order / ...) so they aren't flagged as
-    # operator gaps below. Skip when preprocess is already done so mid-run
-    # relaunches (e.g. after a memory edit) do not spend minutes re-scanning raw
-    # data on NFS. Best-effort; never blocks.
+    # Best-effort prefill of data-derivable preprocess rows; skip once preprocess is done.
     iv_path = analysis_dir / ".brieflow" / "interview.json"
     if (
         probe_preprocess
@@ -2394,8 +2390,12 @@ def run_screen(args) -> int:
                 priority="action_needed",
             )
     elif rc != _RC_AWAITING_LAUNCH:
-        # RC8 is excluded: the gate's exit is a run that never started, not a failure.
-        _safe(_draft_issue, analysis_dir, tag, rc)
+        # Skip upstream issue drafts for operator-setup pauses (gaps, disk, layout, API key, unconfigured analyze).
+        if (
+            rc not in _NO_ISSUE_DRAFT_RCS
+            and _paused_reason(analysis_dir) not in _OPERATOR_PAUSE_REASONS
+        ):
+            _safe(_draft_issue, analysis_dir, tag, rc)
         _safe(
             lambda: hooks.on_failure(
                 analysis_dir, screen_id, _latest_diag_bundle(analysis_dir, tag)
@@ -2483,9 +2483,27 @@ def _read_last_escalation(analysis_dir: Path, tag: str) -> dict:
     return doc
 
 
+_NO_ISSUE_DRAFT_RCS = frozenset({
+    _RC_AWAITING_LAUNCH,
+    _RC_TEMPLATE_GAP,
+    _RC_DISK_UNAVAIL,
+    _RC_DATA_LAYOUT,
+})
+_OPERATOR_PAUSE_REASONS = frozenset({
+    "mozzarellm_not_configured",
+    "missing_api_key",
+    "insecure_env_file",
+})
+
+
 def _paused_phase(analysis_dir: Path) -> str | None:
     """The phase set_paused last recorded, for the failures that carry no classification."""
     return (_read_progress(analysis_dir).get("paused") or {}).get("phase") or None
+
+
+def _paused_reason(analysis_dir: Path) -> str | None:
+    """The reason set_paused last recorded, for filtering operator-setup pauses."""
+    return (_read_progress(analysis_dir).get("paused") or {}).get("reason") or None
 
 
 def _latest_diag_bundle(analysis_dir: Path, tag: str) -> Path | None:
@@ -2548,8 +2566,7 @@ def _run_phase_range(
             notify(analysis_dir, tag, "phase classify: RUN_CLASSIFY is off — skipped")
             continue
 
-        # Explicit opt-out for analyze / mozzarellm: never mark analyze complete or
-        # claim full completion when cluster annotation was skipped.
+        # Explicit opt-out for analyze: skip without marking complete or claiming full completion.
         if (
             phase == "analyze"
             and (_find_iv_row(iv, "RUN_ANALYZE", "analyze") or {}).get("value") is False
@@ -2712,9 +2729,7 @@ def _run_phase_range(
                 return 0
             continue
 
-        # analyze configures the billable mozzarellm stage: verify clusterings were
-        # selected, stop for price approval, verify analysis/.env key, then run
-        # flow.sh mozzarellm and verify outputs before marking complete.
+        # Billable analyze stage: verify views, price gate, .env key/permissions, run mozzarellm, verify outputs.
         if phase == "analyze":
             cfg_file = analysis_dir / args.config
             cfg_doc = {}
@@ -2778,6 +2793,24 @@ def _run_phase_range(
                     notify(analysis_dir, tag, msg, priority="action_needed")
                     set_paused(analysis_dir, phase, "missing_api_key")
                     return _RC_TEMPLATE_GAP
+                if key_status.get("env_exists", key_status.get("source") != "environ"):
+                    env_fp = key_status.get("env_path") or str(analysis_dir / ".env")
+                    remediations: list[str] = []
+                    if not key_status.get("mode_ok", False):
+                        remediations.append(f"file is group/world-readable (run: chmod 600 {env_fp})")
+                    if not key_status.get("gitignored", False):
+                        remediations.append(
+                            f".env is not git-ignored (add '.env' to .gitignore or run: "
+                            f"brieflow_env_file.py init --analysis-dir {analysis_dir})"
+                        )
+                    if remediations:
+                        msg = (
+                            f"analyze: refusing billable mozzarellm run due to insecure {env_fp}: "
+                            + "; ".join(remediations)
+                        )
+                        notify(analysis_dir, tag, msg, priority="action_needed")
+                        set_paused(analysis_dir, phase, "insecure_env_file")
+                        return _RC_TEMPLATE_GAP
 
             record_decision(
                 analysis_dir,

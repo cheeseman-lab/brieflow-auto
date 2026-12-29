@@ -145,6 +145,21 @@ def _parquet_stats(files: list[Path]) -> dict:
     return out
 
 
+def _well_level_parquets(pq_dir: Path, suffix: str) -> list[Path]:
+    """Locate well-level parquets without descending into per-tile subdirectories."""
+    found: set[Path] = set()
+    # Flat TIFF layout: P-<plate>_W-<well>__<suffix> (skip per-tile _T- files).
+    for p in pq_dir.glob(f"*{suffix}"):
+        if p.is_file() and "_T-" not in p.name:
+            found.add(p)
+    # Zarr nested well layout: <plate>/<row>/<col>/<suffix> or <plate>/<well>/<suffix>.
+    for pat in (f"*/*/*/{suffix}", f"*/*/{suffix}"):
+        for p in pq_dir.glob(pat):
+            if p.is_file():
+                found.add(p)
+    return sorted(found)
+
+
 # ---------------------------------------------------------------------------
 # Main probe
 # ---------------------------------------------------------------------------
@@ -339,15 +354,14 @@ def probe_geometry(analysis_dir: Path, config_path: Path) -> dict:
         except (TypeError, ValueError):
             pass
 
-    # Upstream parquet footprints (fast footer reads, zero data loaded): drive
-    # merge and aggregate memory formulas from actual data scale.
+    # Upstream well-level parquet footprints drive merge/aggregate memory formulas.
     root_fp_raw = (cfg.get("all") or {}).get("root_fp") or "brieflow_output"
     root_fp = Path(root_fp_raw)
     if not root_fp.is_absolute():
         root_fp = analysis_dir / root_fp
     ph_pq_dir = root_fp / "phenotype" / "parquets"
     if ph_pq_dir.exists():
-        ph_pqs = sorted(ph_pq_dir.rglob("*phenotype_cp.parquet"))
+        ph_pqs = _well_level_parquets(ph_pq_dir, "phenotype_cp.parquet")
         ps = _parquet_stats(ph_pqs)
         if ps:
             geo["max_phenotype_well_mb"] = ps.get("max_mb")
@@ -356,7 +370,7 @@ def probe_geometry(analysis_dir: Path, config_path: Path) -> dict:
                 geo["n_phenotype_features"] = ps["n_cols"]
     merge_pq_dir = root_fp / "merge" / "parquets"
     if merge_pq_dir.exists():
-        merge_pqs = sorted(merge_pq_dir.rglob("*merge_final.parquet"))
+        merge_pqs = _well_level_parquets(merge_pq_dir, "merge_final.parquet")
         ms = _parquet_stats(merge_pqs)
         if ms:
             geo["max_merge_well_mb"] = ms.get("max_mb")

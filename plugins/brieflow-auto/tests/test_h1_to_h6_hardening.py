@@ -43,6 +43,7 @@ import brieflow_phases as bph  # noqa: E402
 import brieflow_qc as bqc  # noqa: E402
 import brieflow_recover as brec  # noqa: E402
 import brieflow_resolve_resources as bres  # noqa: E402
+import brieflow_runloop as brl  # noqa: E402
 import brieflow_runner as brun  # noqa: E402
 import brieflow_screen_geometry as bgeo  # noqa: E402
 import brieflow_screen_yaml as bsy  # noqa: E402
@@ -95,6 +96,34 @@ def test_h1_verify_phase_plates_catches_missing_plate_and_well(tmp_path):
     rep2 = bph.verify_phase_plates(tmp_path, "sbs")
     assert rep2["ok"] is True
     assert rep2["missing_plates"] == []
+
+
+def test_h1_verify_phase_plates_supports_phenix_zarr_wells(tmp_path):
+    """Opera Phenix wells (r02c05, R03C11) nest as <plate>/r02/c05/ in zarr layout."""
+    assert bph._split_well_row_col("A1") == ("A", "1")
+    assert bph._split_well_row_col("B12") == ("B", "12")
+    assert bph._split_well_row_col("r02c05") == ("r02", "c05")
+    assert bph._split_well_row_col("R03C11") == ("R03", "C11")
+
+    _write_sbs_combo(tmp_path, {1: ["r02c05", "R03C11"]})
+    sbs = tmp_path / "brieflow_output" / "sbs"
+    (sbs / "eval" / "mapping" / "1").mkdir(parents=True)
+    (sbs / "eval" / "mapping" / "1" / "mapping_overview.tsv").write_text("well\n")
+    (sbs / "eval" / "segmentation" / "1").mkdir(parents=True)
+    (sbs / "eval" / "segmentation" / "1" / "segmentation_overview.tsv").write_text("well\n")
+    (sbs / "parquets" / "1" / "r02" / "c05").mkdir(parents=True)
+    (sbs / "parquets" / "1" / "r02" / "c05" / "cells.parquet").write_bytes(b"PAR1")
+
+    rep_missing = bph.verify_phase_plates(tmp_path, "sbs")
+    assert rep_missing["ok"] is False
+    assert any("R03C11" in msg for msg in rep_missing["missing_details"]["1"])
+    assert not any("r02c05" in msg for msg in rep_missing["missing_details"]["1"])
+
+    (sbs / "parquets" / "1" / "R03" / "C11").mkdir(parents=True)
+    (sbs / "parquets" / "1" / "R03" / "C11" / "cells.parquet").write_bytes(b"PAR1")
+    rep_ok = bph.verify_phase_plates(tmp_path, "sbs")
+    assert rep_ok["ok"] is True
+    assert rep_ok["complete_plates"] == ["1"]
 
 
 def test_h1_recover_ignores_partial_plate_terminal_marker(tmp_path, monkeypatch):
@@ -277,6 +306,42 @@ def test_h3_data_scaled_resolution_and_node_cap(tmp_path):
     assert resolved["bootstrap_gene"]["mem_mb"] == int(1.2 * 20000 + 8000)
 
 
+def test_h3_geometry_ignores_tile_level_phenotype_parquets(tmp_path):
+    """Well-level phenotype_cp.parquet probing skips zarr tile subdirs and TIFF _T- files."""
+    ad = tmp_path / "analysis"
+    (ad / "config").mkdir(parents=True)
+    (ad / "config" / "config.yml").write_text(yaml.safe_dump({"all": {"root_fp": "brieflow_output"}}))
+    ph_pq = ad / "brieflow_output" / "phenotype" / "parquets"
+
+    well_df = pd.DataFrame({f"f_{i}": [float(j) for j in range(400)] for i in range(40)})
+    tile_df = pd.DataFrame({f"f_{i}": [float(j) for j in range(1200)] for i in range(40)})
+
+    # Zarr well + two tile subdirectories under it.
+    z_well = ph_pq / "1" / "r02" / "c05" / "phenotype_cp.parquet"
+    z_well.parent.mkdir(parents=True)
+    well_df.to_parquet(z_well)
+    z_tiles = []
+    for t in ("0", "1"):
+        z_tile = ph_pq / "1" / "r02" / "c05" / t / "phenotype_cp.parquet"
+        z_tile.parent.mkdir(parents=True)
+        tile_df.to_parquet(z_tile)
+        z_tiles.append(z_tile)
+
+    # Flat TIFF well + flat TIFF tile file.
+    t_well = ph_pq / "P-2_W-A1__phenotype_cp.parquet"
+    t_tile = ph_pq / "P-2_W-A1_T-0__phenotype_cp.parquet"
+    well_df.to_parquet(t_well)
+    tile_df.to_parquet(t_tile)
+
+    assert bgeo._well_level_parquets(ph_pq, "phenotype_cp.parquet") == sorted([z_well, t_well])
+    expected_well = bgeo._parquet_stats([z_well, t_well])
+    all_including_tiles = bgeo._parquet_stats([z_well, t_well, *z_tiles, t_tile])
+    geo = bgeo.probe_geometry(ad, ad / "config" / "config.yml")
+    assert geo["total_phenotype_mb"] == expected_well["total_mb"]
+    assert geo["total_phenotype_mb"] < all_including_tiles["total_mb"]
+    assert geo["max_phenotype_well_mb"] == expected_well["max_mb"]
+
+
 def test_h3_high_mem_oom_bump_uses_2x_and_clamps_to_node_ceiling():
     # High-mem cap (160 GB) bumps 2x (~321 GB), not 4x (~641 GB).
     new_mem, _ = brec.compute_oom_bump(
@@ -323,12 +388,16 @@ def test_h4_scaling_timeout_and_slurm_srun_wrapper(tmp_path, monkeypatch):
     monkeypatch.setattr(brun, "probe_partition_max_mem_mb", lambda p: 960000)
 
     seen_cmds = []
+    seen_timeouts = []
 
     def fake_run(cmd, **kw):
         seen_cmds.append(cmd)
+        seen_timeouts.append(kw.get("timeout"))
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    expected_exec_s = brun.notebook_timeout_s("aggregate", {"max_merge_well_mb": 30000})
+    expected_mins = (expected_exec_s + 59) // 60
     res = brun.run_phase_notebook(
         tmp_path,
         "aggregate",
@@ -340,6 +409,9 @@ def test_h4_scaling_timeout_and_slurm_srun_wrapper(tmp_path, monkeypatch):
     assert seen_cmds[0][0] == "srun"
     assert "--partition=u20" in seen_cmds[0]
     assert "--account=lab" in seen_cmds[0]
+    assert f"--time={expected_mins}" in seen_cmds[0]
+    # Outer subprocess timeout includes queue headroom above execution timeout.
+    assert seen_timeouts[0] > expected_exec_s
 
 
 def test_h4_timeout_logged_and_cluster_refuses_truncated_pass(tmp_path, monkeypatch):
@@ -601,3 +673,218 @@ def test_h6_review_hash_stable_across_midrun_resolution_and_memory_edit(tmp_path
     assert r2["review_sha256"] != r1["review_sha256"]
     diffs = blr.diff_reviews(r1, r2)
     assert any("phenotype.ALIGN" in d for d in diffs)
+
+
+# ---------------------------------------------------------------------------
+# Opus review regressions: analyze->mozzarellm wiring, QC --phase all,
+# .env permission/gitignore enforcement, no issue drafts on operator gaps
+# ---------------------------------------------------------------------------
+
+
+def test_analyze_maps_to_mozzarellm_in_runloop_and_qc_skips_empty_analyze(
+    tmp_path, monkeypatch, capsys
+):
+    assert bph.snakemake_module("analyze") == "mozzarellm"
+    assert bph.snakemake_module("sbs") == "sbs"
+
+    ns = argparse.Namespace(
+        analysis_dir=tmp_path,
+        config="config/config.yml",
+        backend="slurm",
+        jobs=10,
+        array_limit=10,
+        use_arrays=False,
+        latency_wait=5,
+        cpus_per_task=1,
+        mem_recs=None,
+        max_attempts=3,
+        forcerun=[],
+    )
+    run_cmd = brl.build_run_cmd(ns, ["analyze"], "t1", "", 1)
+    rec_cmd = brl.build_recover_cmd(ns, ["analyze"], 1)
+    assert run_cmd[run_cmd.index("--modules") + 1] == "mozzarellm"
+    assert rec_cmd[rec_cmd.index("--modules") + 1] == "mozzarellm"
+
+    (tmp_path / "brieflow_output").mkdir()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["brieflow_qc.py", "--analysis-dir", str(tmp_path), "--phase", "all", "--json"],
+    )
+    assert bqc.main() == 0
+    verdicts = json.loads(capsys.readouterr().out)
+    assert "analyze" not in {v["phase"] for v in verdicts}
+    assert not (tmp_path / "brieflow_output" / "analyze" / "eval" / "qc_summary.json").exists()
+
+
+def _make_analyze_args(ad: Path, *, approve_mozzarellm: bool = True) -> argparse.Namespace:
+    return argparse.Namespace(
+        analysis_dir=ad,
+        tag="run_env_guard",
+        config="config/config.yml",
+        backend="local",
+        jobs=10,
+        array_limit=10,
+        use_arrays=False,
+        latency_wait=5,
+        cpus_per_task=1,
+        mem_recs=None,
+        max_attempts=3,
+        no_aggregate_efficiency=True,
+        require_rerun=None,
+        forcerun=[],
+        oom_cascade_threshold=3,
+        oom_poll_seconds=30,
+        disk_warn_pct=0.99,
+        disk_abort_pct=0.995,
+        only="analyze",
+        from_phase=None,
+        through=None,
+        approved=True,
+        approve_mozzarellm=approve_mozzarellm,
+    )
+
+
+def _setup_analyze_screen(tmp_path: Path, *, with_combo_row: bool = True) -> tuple[Path, Path]:
+    repo = tmp_path / "screen-analysis"
+    (repo / ".git").mkdir(parents=True)
+    ad = repo / "analysis"
+    (ad / ".brieflow").mkdir(parents=True)
+    (ad / "brieflow_output").mkdir()
+    (ad / "config").mkdir()
+    cfg = {
+        "mozzarellm": {
+            "combo_fp": "config/mozzarellm_combo.tsv",
+            "model": "claude-sonnet-5",
+            "mode": "cot",
+            "mcp": True,
+            "run_name": "run1",
+        }
+    }
+    (ad / "config" / "config.yml").write_text(yaml.safe_dump(cfg))
+    header = "cell_class\tchannel_combo\tleiden_resolution\tscreen_context_fp\n"
+    row = "all\tDAPI_GFP\t18\tconfig/mozzarellm_context/ctx.json\n" if with_combo_row else ""
+    (ad / "config" / "mozzarellm_combo.tsv").write_text(header + row)
+    nb_log = ad / ".brieflow" / "analyze.notebook.log"
+    nb_log.write_text("42 clusters over 1 clusterings, estimated input cost $2.50\n")
+    if with_combo_row:
+        # Pre-seed matching price review so --approve-mozzarellm clears the price gate.
+        est = brun.parse_mozzarellm_price_estimate(nb_log)
+        brun.write_mozzarellm_price_review(ad, cfg, est)
+    return repo, ad
+
+
+def test_h5_env_security_enforced_and_operator_gaps_skip_issue_drafts(tmp_path):
+    """World-readable or non-gitignored .env blocks mozzarellm; missing key, insecure .env,
+    and unconfigured mozzarellm must never open upstream issue drafts."""
+    # Case 1: world-readable .env + not git-ignored -> refused (rc=3), no issue draft.
+    repo, ad = _setup_analyze_screen(tmp_path / "case_insecure")
+    env_fp = ad / ".env"
+    env_fp.write_text("ANTHROPIC_API_KEY=sk-ant-valid-test-key-1234567890\n")
+    os.chmod(env_fp, 0o644)
+    notifies: list[str] = []
+    args = _make_analyze_args(ad, approve_mozzarellm=True)
+    with (
+        patch.object(brun, "resolve_all_phases", return_value={"filled": [], "gaps": []}),
+        patch.object(brun, "screen_yaml_check", return_value={"parses": True, "missing": []}),
+        patch.object(brun, "input_layout_check", return_value=0),
+        patch.object(brun, "load_lab_defaults", return_value={"recovery": {"max_attempts": 3}}),
+        patch.object(brun, "probe_geometry", return_value={}),
+        patch.object(brun, "compute_disk_requirements", return_value={"phase_breakdown": {}}),
+        patch.object(brun, "check_disk_available", return_value={"ok": True}),
+        patch.object(brun, "load_interview", return_value={"params": []}),
+        patch.object(brun, "_conda_env", return_value="env"),
+        patch.object(brun, "write_launch_review", return_value={"review_sha256": "x"}),
+        patch.object(brun, "launch_approved", return_value=True),
+        patch.object(brun, "write_run_manifest", return_value=None),
+        patch.object(brun, "notify_selftest"),
+        patch.object(brun, "resolve_analyze_selection", return_value=None),
+        patch.object(
+            brun,
+            "run_phase_notebook",
+            return_value={"ok": True, "returncode": 0, "log": ad / ".brieflow" / "analyze.notebook.log"},
+        ),
+        patch.object(brun, "run_one_phase") as mock_run_phase,
+        patch.object(brun, "notify", side_effect=lambda *a, **k: notifies.append(a[2])),
+    ):
+        rc = brun.run_screen(args)
+        assert rc == brun._RC_TEMPLATE_GAP
+        mock_run_phase.assert_not_called()
+        assert any("chmod 600" in m and ".gitignore" in m for m in notifies)
+        assert not (ad / ".brieflow" / "issue_draft.json").exists()
+
+    # Case 2: missing API key -> refused (rc=3), no issue draft.
+    _, ad_missing = _setup_analyze_screen(tmp_path / "case_missing_key")
+    with (
+        patch.object(brun, "resolve_all_phases", return_value={"filled": [], "gaps": []}),
+        patch.object(brun, "screen_yaml_check", return_value={"parses": True, "missing": []}),
+        patch.object(brun, "input_layout_check", return_value=0),
+        patch.object(brun, "load_lab_defaults", return_value={"recovery": {"max_attempts": 3}}),
+        patch.object(brun, "probe_geometry", return_value={}),
+        patch.object(brun, "compute_disk_requirements", return_value={"phase_breakdown": {}}),
+        patch.object(brun, "check_disk_available", return_value={"ok": True}),
+        patch.object(brun, "load_interview", return_value={"params": []}),
+        patch.object(brun, "_conda_env", return_value="env"),
+        patch.object(brun, "write_launch_review", return_value={"review_sha256": "x"}),
+        patch.object(brun, "launch_approved", return_value=True),
+        patch.object(brun, "write_run_manifest", return_value=None),
+        patch.object(brun, "notify_selftest"),
+        patch.object(brun, "resolve_analyze_selection", return_value=None),
+        patch.object(
+            brun,
+            "run_phase_notebook",
+            return_value={
+                "ok": True,
+                "returncode": 0,
+                "log": ad_missing / ".brieflow" / "analyze.notebook.log",
+            },
+        ),
+        patch.object(
+            brun,
+            "check_api_key",
+            return_value={
+                "ok": False,
+                "env_var": "ANTHROPIC_API_KEY",
+                "reason": "ANTHROPIC_API_KEY not set",
+                "env_exists": False,
+                "mode_ok": False,
+                "gitignored": False,
+            },
+        ),
+        patch.object(brun, "notify"),
+    ):
+        rc_missing = brun.run_screen(_make_analyze_args(ad_missing, approve_mozzarellm=True))
+        assert rc_missing == brun._RC_TEMPLATE_GAP
+        assert not (ad_missing / ".brieflow" / "issue_draft.json").exists()
+
+    # Case 3: mozzarellm not configured (empty combo table, rc=5) -> no issue draft.
+    _, ad_empty = _setup_analyze_screen(tmp_path / "case_unconfigured", with_combo_row=False)
+    with (
+        patch.object(brun, "resolve_all_phases", return_value={"filled": [], "gaps": []}),
+        patch.object(brun, "screen_yaml_check", return_value={"parses": True, "missing": []}),
+        patch.object(brun, "input_layout_check", return_value=0),
+        patch.object(brun, "load_lab_defaults", return_value={"recovery": {"max_attempts": 3}}),
+        patch.object(brun, "probe_geometry", return_value={}),
+        patch.object(brun, "compute_disk_requirements", return_value={"phase_breakdown": {}}),
+        patch.object(brun, "check_disk_available", return_value={"ok": True}),
+        patch.object(brun, "load_interview", return_value={"params": []}),
+        patch.object(brun, "_conda_env", return_value="env"),
+        patch.object(brun, "write_launch_review", return_value={"review_sha256": "x"}),
+        patch.object(brun, "launch_approved", return_value=True),
+        patch.object(brun, "write_run_manifest", return_value=None),
+        patch.object(brun, "notify_selftest"),
+        patch.object(brun, "resolve_analyze_selection", return_value=None),
+        patch.object(
+            brun,
+            "run_phase_notebook",
+            return_value={
+                "ok": True,
+                "returncode": 0,
+                "log": ad_empty / ".brieflow" / "analyze.notebook.log",
+            },
+        ),
+        patch.object(brun, "notify"),
+    ):
+        rc_unconf = brun.run_screen(_make_analyze_args(ad_empty, approve_mozzarellm=True))
+        assert rc_unconf == brun._RC_NOTEBOOK_FAIL
+        assert not (ad_empty / ".brieflow" / "issue_draft.json").exists()

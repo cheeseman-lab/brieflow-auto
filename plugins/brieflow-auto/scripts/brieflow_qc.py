@@ -778,9 +778,9 @@ def main() -> int:
         ap.error("unknown phase %r; expected one of %s" % (args.phase, ", ".join(PHASES + ["all"])))
 
     brieflow_output = Path(args.analysis_dir).resolve() / "brieflow_output"
-    # Notebook-only phases produce no eval/ outputs, so "all" skips them.
+    # Notebook-only phases and phases without a QC extractor produce no eval/ outputs.
     phases = (
-        [p for p in PHASES if p not in NOTEBOOK_ONLY_PHASES]
+        [p for p in PHASES if p not in NOTEBOOK_ONLY_PHASES and p in _EXTRACTORS]
         if args.phase == "all"
         else [args.phase]
     )

@@ -41,11 +41,7 @@ REVIEW_HTML = "launch_review.html"
 _ARGV_DROP = ("--approved", "--screen")
 
 
-# Values the runner itself writes during a run (test tiles, sweep winners, merge anchors,
-# analyze view selections). Neither their values nor their initial None -> auto-probe /
-# tuned-confirmed transition changes the review hash, so relaunching with --approved after
-# a mid-run memory edit never re-triggers exit 8. Moving a row to value_source="operator"
-# still hashes its concrete value.
+# Runner-populated sources/buckets hash to a stable token until set by the operator.
 RUNNER_WRITTEN_SOURCES = ("auto-probe", "tuned-confirmed")
 RUNNER_RESOLVED_BUCKETS = ("auto-probe", "agent-resolved")
 

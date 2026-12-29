@@ -250,7 +250,15 @@ def _run_happy(
             return_value={"price_sha256": "mz_sha", "n_views": 1},
         ),
         patch.object(
-            rn, "check_api_key", return_value={"ok": True, "env_var": "ANTHROPIC_API_KEY"}
+            rn,
+            "check_api_key",
+            return_value={
+                "ok": True,
+                "env_var": "ANTHROPIC_API_KEY",
+                "env_exists": True,
+                "mode_ok": True,
+                "gitignored": True,
+            },
         ),
         patch.object(rn, "verify_phase_plates", return_value={"ok": True, "missing_plates": []}),
     ]

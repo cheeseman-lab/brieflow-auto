@@ -72,7 +72,15 @@ def _approve_launch(ap, monkeypatch):
         lambda *a, **k: {"price_sha256": "mz_sha", "n_views": 1},
     )
     monkeypatch.setattr(
-        ap, "check_api_key", lambda *a, **k: {"ok": True, "env_var": "ANTHROPIC_API_KEY"}
+        ap,
+        "check_api_key",
+        lambda *a, **k: {
+            "ok": True,
+            "env_var": "ANTHROPIC_API_KEY",
+            "env_exists": True,
+            "mode_ok": True,
+            "gitignored": True,
+        },
     )
     monkeypatch.setattr(ap, "verify_phase_plates", lambda *a, **k: {"ok": True, "missing_plates": []})
 

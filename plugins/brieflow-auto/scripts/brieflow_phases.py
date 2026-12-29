@@ -18,6 +18,8 @@ order, QC, interview review, and the runner loop all follow.
 
 from __future__ import annotations
 
+import re
+
 #: Full dependency order as (phase, phase-notebook filename). preprocess writes
 #: the combo TSVs later phases reference, so order is load-bearing.
 PIPELINE_PHASES: list[tuple[str, str]] = [
@@ -47,6 +49,7 @@ PHASE_SNAKEMAKE_MODULE: dict[str, str] = {"analyze": "mozzarellm"}
 def snakemake_module(phase: str) -> str:
     """Snakemake/flow.sh module name for a pipeline phase."""
     return PHASE_SNAKEMAKE_MODULE.get(phase, phase)
+
 
 #: Ordered phase names, including optional slots.
 PHASE_ORDER: tuple[str, ...] = tuple(phase for phase, _ in PIPELINE_PHASES)
@@ -80,12 +83,21 @@ def notebook_phase(nb_path) -> str | None:
     return phase if phase in PHASE_NOTEBOOKS else None
 
 
-def _split_well_row_col(well: str) -> tuple[str, str] | None:
-    """Split a standard well label like 'A1' or 'B12' into ('A', '1')."""
-    import re
+#: Canonical well -> (row, col) patterns matching brieflow's WELL_ROWCOL_PATTERNS.
+_WELL_ROWCOL_PATTERNS = (
+    re.compile(r"^([A-Za-z]+)(\d+)$"),
+    re.compile(r"^([Rr]\d+)([Cc]\d+)$"),
+)
 
-    m = re.match(r"^([A-Za-z]+)(\d+)$", str(well).strip())
-    return (m.group(1), m.group(2)) if m else None
+
+def _split_well_row_col(well: str) -> tuple[str, str] | None:
+    """Split a plate well ('A1' -> ('A', '1')) or Phenix well ('r02c05' -> ('r02', 'c05'))."""
+    s = str(well).strip()
+    for pat in _WELL_ROWCOL_PATTERNS:
+        m = pat.match(s)
+        if m:
+            return (m.group(1), m.group(2))
+    return None
 
 
 def _well_file_exists(base_dir, plate: str, well: str, suffix: str) -> bool:

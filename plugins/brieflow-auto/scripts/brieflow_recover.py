@@ -66,8 +66,7 @@ from brieflow_classify import classify_failure  # noqa: E402,F401  (re-export: f
 #     peak is already known to be at-cap and unreliable as a bottom line.
 OOM_FIRST_BUMP_X = 4.0
 OOM_REPEAT_BUMP_X = 4.0
-# Above 64 GB, 4x overshoots (e.g. 160 GB -> 641 GB, stranding jobs on the few largest nodes);
-# use a gentler 2x multiplier and clamp at the partition's largest node size.
+# Above 64 GB, use a 2x OOM bump clamped to partition max node size to avoid overshooting.
 HIGH_MEM_BUMP_THRESHOLD_MB = 64_000
 OOM_HIGH_MEM_BUMP_X = 2.0
 
@@ -386,10 +385,7 @@ def main() -> int:
     info(f"terminal_module={terminal_module} modules={args.modules}")
     info(f"attempt={args.attempt}/{args.max_attempts}")
 
-    # ---- find master log + verify plates before ever calling success ----
-    # Plate-sequential phases (preprocess, sbs, phenotype) write one snakemake log
-    # per plate, so an earlier plate's terminal marker must never mask a later
-    # plate's failure or unstarted plates.
+    # Verify master log errors and all plate outputs before accepting any terminal marker.
     master_log = find_master_log(analysis_dir, args.flow_log)
     errors = parse_errors_from_master_log(master_log) if master_log else []
     try:
@@ -695,14 +691,15 @@ def main() -> int:
                 }
             )
 
-        # If every bump was skipped for exceeding MAX_REASONABLE_MEM_MB, escalate.
+        # Escalate if every bump exceeded the effective node/max memory ceiling.
         if not bumps_written:
             emit(
                 {
                     "action": "escalate",
                     "reason": (
                         f"all {len(bumps_skipped)} OOM-rule bumps exceed "
-                        f"MAX_REASONABLE_MEM_MB={MAX_REASONABLE_MEM_MB}; "
+                        f"ceiling {effective_mem_cap} MB "
+                        f"(MAX_REASONABLE_MEM_MB={MAX_REASONABLE_MEM_MB}); "
                         "dataset-scale issue, ask cluster IT or revisit script."
                     ),
                     "skipped_bumps": bumps_skipped,
