@@ -177,9 +177,9 @@ notebook_defaults:                # lab-standard values patched into the exact n
     CONTROL_SCOPE: pooled
     CLUSTER_CONTROL_KEY: null
   analyze:
-    RUN_ANALYZE: false
+    RUN_ANALYZE: true
     CONFIG_FILE_PATH: config/config.yml
-    RESOLUTION_METRIC: corum_enrichment
+    RESOLUTION_METRIC: balanced
     RESOLUTION_USE_FILTERED: false
     MOZZARELLM_MODEL: claude-sonnet-5
     MOZZARELLM_MODE: cot
@@ -190,7 +190,7 @@ notebook_defaults:                # lab-standard values patched into the exact n
     MOZZARELLM_N_FEATURES: 20
     MOZZARELLM_FDR_THRESHOLD: null
     MOZZARELLM_MAX_TOKENS: 64000
-    MOZZARELLM_ANNOTATE_SELECTED: true
+    MOZZARELLM_ANNOTATE_SELECTED: false
     MOZZARELLM_REWRITE_CONTEXTS: false
     MOZZARELLM_RUN_NAME: run1
     MOZZARELLM_MAX_WORKERS: 8
@@ -216,4 +216,13 @@ recovery: {max_attempts: 3}
 cluster_selection:                # QC selection criteria; pairs with qc_gates cluster genes_per_cluster gate
   target_genes_per_cluster: 20
   genes_per_cluster_tolerance: 5
+analyze_selection:                # predefined mozzarellm views (via brieflow's panel_tier_clusterings + find_optimal_resolution)
+  panel_tiers: [full panel, grouped panel, DNA-only baseline]
+  resolution_metric: balanced
+notebook_exec:                    # phase notebook execution (Slurm allocation + scaling timeout)
+  run_in_allocation: true         # backend=slurm: run phase notebooks on a compute node via srun, never on head node
+  cpus: 4
+  base_timeout_s: 3600
+  max_timeout_s: 43200
+  min_mem_gb: 32
 # qc_gates live in qc_gates.yaml (the QC foundation); referenced, not duplicated

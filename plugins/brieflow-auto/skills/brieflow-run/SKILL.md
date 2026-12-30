@@ -153,8 +153,10 @@ never claim that a journal alone is a saved rollout.
    — the one-glance "everything that was auto-decided" artifact (badge counts +
    attention sections + every param by phase). Surface the `⛔ Needs your answer`
    and `📝 From your notes` sections first, point the operator at the HTML summary,
-   apply any confirmed note-derived overrides (`set_value`, source `operator`)
-   before launching.
+   apply any confirmed note-derived overrides (`set_value`, source `operator`), and
+   fill any blank `phenotype.channels[].description` entries in `screen.yaml` (check
+   via `scripts/brieflow_screen_yaml.py check --analysis-dir <abs-analysis-dir>` —
+   descriptions go verbatim into mozzarellm's screen context) before launching.
 
    **Tuned segmentation from goudacell.** When `phenotype.segmentation_overrides` in
    `screen.yaml` names the block of `config.yml` keys goudacell exported (relative to
@@ -239,7 +241,20 @@ never claim that a journal alone is a saved rollout.
      "$SCRIPTS_DIR/../bin/brieflow-run" --analysis-dir <abs-analysis-dir> --backend <slurm|local> \
          --accept-qc <phase> --approved
      ```
+   - mozzarellm price gate (exit 8 at `analyze`) — `7_analyze.py` predefined the
+     panel-tier views (`full panel`, `grouped panel`, `DNA-only baseline` at
+     `"optimal"` resolution via brieflow's `panel_tier_clusterings` and
+     `find_optimal_resolution`) and wrote `.brieflow/mozzarellm_price_review.json`.
+     Show the operator the cluster count, views, and dry-run input cost (noting
+     that output tokens dominate total spend); on approval, relaunch with
+     `--approve-mozzarellm --approved` (requires a valid provider API key in
+     `analysis/.env`, mode 0600, git-ignored). Setting `RUN_ANALYZE=False` skips
+     annotation explicitly and is reported honestly instead of claiming completion.
    - run failure after recovery (recovery exhausted) — inspect with `/brieflow-status`.
+     The agent owns compute-only recovery (memory bumps, transient `NODE_FAIL`
+     retries, resuming after missing-plate verification) without asking; only
+     scientific choices (thresholds, wells, controls, skipped cycles, QC acceptance,
+     billable API spend) pause for the operator.
    - upstream-rerun guard — a completed upstream phase would re-run; confirm before forcing.
    - disk shortfall — free space / change target.
    - notebook failure — the phase's config was never written; read the log the notify names.
@@ -276,17 +291,20 @@ is not asked again:
   it; the run then starts from the same recorded values. `.brieflow/run_manifest.json` records the plugin
   and pipeline versions of the earlier run for comparison.
 
-## Where sweeps run
+## Where sweeps and phase notebooks run
 
-With `--backend slurm`, the runner's parameter sweeps run on a compute node through `srun`
-(`scripts/brieflow_sweep_alloc.py`; resources and the on/off switch are `sweep_tiles.*` in
-`data/lab_defaults.yaml`; partition and account come from `slurm/config.yaml`), never on the
-host the runner orchestrates from. A live-kernel sweep pays each tile's baseline (load, align,
-segment) once; its limit scales with the tile's image size. A sweep that stops on a time limit
-is reported as a timeout (`SweepTimeout`), not as "no finite mapping rate". The headless
-fallback (`scripts/brieflow_cell_runner.py`) also primes each tile once and then reruns only
-the cells downstream of the changed marker that the metric needs. Refine points are fixed once
-from the first batch of tiles and probed on every tile, so refine rows compare across tiles.
+With `--backend slurm`, both parameter sweeps (`scripts/brieflow_sweep_alloc.py`) and
+phase notebooks (`run_phase_notebook` in `scripts/brieflow_runner.py`; configured by
+`notebook_exec.*` in `data/lab_defaults.yaml`) run on a compute node through `srun`
+(partition and account from `slurm/config.yaml`), never on the launch/head node. Phase
+notebook memory and timeout scale with screen size from `.brieflow/geometry.json`
+(overridable with `BRIEFLOW_NOTEBOOK_TIMEOUT_S`). A live-kernel sweep pays each tile's
+baseline (load, align, segment) once; its limit scales with the tile's image size. A
+sweep that stops on a time limit is reported as a timeout (`SweepTimeout`), not as "no
+finite mapping rate". The headless fallback (`scripts/brieflow_cell_runner.py`) also
+primes each tile once and then reruns only the cells downstream of the changed marker
+that the metric needs. Refine points are fixed once from the first batch of tiles and
+probed on every tile, so refine rows compare across tiles.
 
 ## Watching a run
 

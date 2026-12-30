@@ -25,10 +25,12 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "brieflow_runner.py"
 PHASES = ["preprocess", "sbs", "phenotype", "merge", "classify", "aggregate", "cluster", "analyze"]
-# classify and analyze are notebook-only: they are configured and marked done
-# like any other phase, but have no snakemake module, so they never reach
-# run_one_phase.
-RUN_PHASES = [p for p in PHASES if p not in ("classify", "analyze")]
+# classify is notebook-only; analyze runs the mozzarellm snakemake module.
+RUN_PHASES = [
+    "mozzarellm" if p == "analyze" else p
+    for p in PHASES
+    if p != "classify"
+]
 
 
 @pytest.fixture(scope="module")
@@ -62,10 +64,40 @@ def _approve_launch(ap, monkeypatch):
     carry no --approved, so approve every run here and let the loop proceed."""
     monkeypatch.setattr(ap, "write_launch_review", lambda *a, **k: {"review_sha256": "x"})
     monkeypatch.setattr(ap, "launch_approved", lambda *a, **k: True)
+    monkeypatch.setattr(ap, "resolve_analyze_selection", lambda *a, **k: None)
+    monkeypatch.setattr(ap, "read_prior_price_review_hash", lambda *a, **k: "mz_sha")
+    monkeypatch.setattr(
+        ap,
+        "write_mozzarellm_price_review",
+        lambda *a, **k: {"price_sha256": "mz_sha", "n_views": 1},
+    )
+    monkeypatch.setattr(
+        ap,
+        "check_api_key",
+        lambda *a, **k: {
+            "ok": True,
+            "env_var": "ANTHROPIC_API_KEY",
+            "env_exists": True,
+            "mode_ok": True,
+            "gitignored": True,
+        },
+    )
+    monkeypatch.setattr(ap, "verify_phase_plates", lambda *a, **k: {"ok": True, "missing_plates": []})
 
 
 def _make_args(analysis_dir: Path) -> argparse.Namespace:
     """Build a minimal args namespace matching run_one_phase's expectations."""
+    cfg_dir = Path(analysis_dir) / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    if not (cfg_dir / "config.yml").exists():
+        (cfg_dir / "config.yml").write_text(
+            "mozzarellm:\n  combo_fp: config/mozzarellm_combo.tsv\n  model: claude-sonnet-5\n"
+        )
+    if not (cfg_dir / "mozzarellm_combo.tsv").exists():
+        (cfg_dir / "mozzarellm_combo.tsv").write_text(
+            "cell_class\tchannel_combo\tleiden_resolution\tscreen_context_fp\n"
+            "all\tDAPI\t5\tconfig/mozzarellm_context/ctx.json\n"
+        )
     return argparse.Namespace(
         analysis_dir=analysis_dir,
         tag="run_test",
@@ -85,6 +117,7 @@ def _make_args(analysis_dir: Path) -> argparse.Namespace:
         oom_poll_seconds=30,
         disk_warn_pct=80,
         disk_abort_pct=90,
+        approve_mozzarellm=True,
     )
 
 
@@ -1055,15 +1088,16 @@ def test_notebook_before_snakemake_per_phase(ap, tmp_path):
     # Verify per-phase ordering: for each phase, the notebook call must appear
     # strictly before the snakemake call in call_order.
     for phase in RUN_PHASES:
+        nb_phase = "analyze" if phase == "mozzarellm" else phase
         nb_idx = next(
-            (i for i, (kind, ph) in enumerate(call_order) if kind == "notebook" and ph == phase),
+            (i for i, (kind, ph) in enumerate(call_order) if kind == "notebook" and ph == nb_phase),
             None,
         )
         run_idx = next(
             (i for i, (kind, ph) in enumerate(call_order) if kind == "snakemake" and ph == phase),
             None,
         )
-        assert nb_idx is not None, f"run_phase_notebook not called for phase {phase}"
+        assert nb_idx is not None, f"run_phase_notebook not called for phase {nb_phase}"
         assert run_idx is not None, f"run_one_phase not called for phase {phase}"
         assert nb_idx < run_idx, (
             f"Phase {phase}: run_phase_notebook (idx={nb_idx}) must come before "
@@ -1243,8 +1277,11 @@ def test_finished_phase_with_unchanged_config_is_gated_not_resubmitted(ap, tmp_p
     args.from_phase = "sbs"  # an upstream phase that ran later would make the marker stale
     (tmp_path / ".brieflow").mkdir()
     (tmp_path / "brieflow_output").mkdir()
-    (tmp_path / "config").mkdir()
-    (tmp_path / "config" / "config.yml").write_text("sbs: {threshold_reads: 400}\n")
+    (tmp_path / "config").mkdir(exist_ok=True)
+    (tmp_path / "config" / "config.yml").write_text(
+        "sbs: {threshold_reads: 400}\n"
+        "mozzarellm: {combo_fp: config/mozzarellm_combo.tsv, model: claude-sonnet-5}\n"
+    )
     ap.write_phase_marker(tmp_path, "sbs", "run_1", "config/config.yml")
     notify_calls, mark_done_calls = [], []
     patches = [p for p in _happy_patches(ap, notify_calls, mark_done_calls)

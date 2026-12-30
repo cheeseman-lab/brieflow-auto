@@ -181,6 +181,18 @@ def _run_happy(
     analysis_dir = Path(args.analysis_dir)
     (analysis_dir / ".brieflow").mkdir(exist_ok=True)
     (analysis_dir / "brieflow_output").mkdir(exist_ok=True)
+    (analysis_dir / "config").mkdir(exist_ok=True)
+    if not (analysis_dir / "config" / "config.yml").exists():
+        (analysis_dir / "config" / "config.yml").write_text(
+            "mozzarellm:\n  combo_fp: config/mozzarellm_combo.tsv\n  model: claude-sonnet-5\n"
+        )
+    if not (analysis_dir / "config" / "mozzarellm_combo.tsv").exists():
+        (analysis_dir / "config" / "mozzarellm_combo.tsv").write_text(
+            "cell_class\tchannel_combo\tleiden_resolution\tscreen_context_fp\n"
+            "all\tDAPI\t5\tconfig/mozzarellm_context/ctx.json\n"
+        )
+    if not hasattr(args, "approve_mozzarellm"):
+        args.approve_mozzarellm = True
 
     patches = [
         patch.object(rn, "resolve_all_phases", return_value={"filled": [], "gaps": list(gaps)}),
@@ -230,6 +242,25 @@ def _run_happy(
             side_effect=lambda *a, **k: notifies.append((a, k)) if notifies is not None else None,
         ),
         patch.object(rn, "notify_selftest"),
+        patch.object(rn, "resolve_analyze_selection", return_value=None),
+        patch.object(rn, "read_prior_price_review_hash", return_value="mz_sha"),
+        patch.object(
+            rn,
+            "write_mozzarellm_price_review",
+            return_value={"price_sha256": "mz_sha", "n_views": 1},
+        ),
+        patch.object(
+            rn,
+            "check_api_key",
+            return_value={
+                "ok": True,
+                "env_var": "ANTHROPIC_API_KEY",
+                "env_exists": True,
+                "mode_ok": True,
+                "gitignored": True,
+            },
+        ),
+        patch.object(rn, "verify_phase_plates", return_value={"ok": True, "missing_plates": []}),
     ]
     # Landed in later tasks (A6 manifest, A5 hooks) — patch if present. A fake
     # already routed through _install keeps its routing.

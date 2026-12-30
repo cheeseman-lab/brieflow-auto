@@ -89,6 +89,77 @@ def _max_tiles_per_well_per_round(rows: list[dict], group_key: str) -> int:
     return max(len(t) for t in by.values())
 
 
+def _max_tiles_per_plate(rows: list[dict]) -> int:
+    """Maximum distinct (well, tile) count on any single plate."""
+    by: dict = {}
+    for r in rows:
+        if not r.get("tile") or not r.get("plate"):
+            continue
+        by.setdefault(r.get("plate"), set()).add((r.get("well"), r["tile"]))
+    return max((len(t) for t in by.values()), default=0)
+
+
+def _parquet_stats(files: list[Path]) -> dict:
+    """Read parquet footers (fast, zero table load) to estimate uncompressed RAM footprint."""
+    if not files:
+        return {}
+    try:
+        import pyarrow.parquet as pq
+    except Exception:
+        pq = None
+    well_mbs: list[float] = []
+    well_rows: list[int] = []
+    max_cols = 0
+    for fp in files:
+        mb = None
+        if pq is not None:
+            try:
+                meta = pq.read_metadata(fp)
+                uncomp = sum(
+                    meta.row_group(i).total_byte_size for i in range(meta.num_row_groups)
+                )
+                mb = uncomp / (1024 * 1024)
+                well_rows.append(int(meta.num_rows))
+                if meta.num_columns > max_cols:
+                    max_cols = int(meta.num_columns)
+            except Exception:
+                mb = None
+        if mb is None:
+            try:
+                # Compressed parquet is typically ~3-4x smaller than in-memory columns.
+                mb = (fp.stat().st_size / (1024 * 1024)) * 4.0
+            except OSError:
+                continue
+        well_mbs.append(mb)
+    if not well_mbs:
+        return {}
+    out: dict = {
+        "max_mb": round(max(well_mbs), 1),
+        "total_mb": round(sum(well_mbs), 1),
+    }
+    if well_rows:
+        out["max_rows"] = max(well_rows)
+        out["total_rows"] = sum(well_rows)
+    if max_cols:
+        out["n_cols"] = max_cols
+    return out
+
+
+def _well_level_parquets(pq_dir: Path, suffix: str) -> list[Path]:
+    """Locate well-level parquets without descending into per-tile subdirectories."""
+    found: set[Path] = set()
+    # Flat TIFF layout: P-<plate>_W-<well>__<suffix> (skip per-tile _T- files).
+    for p in pq_dir.glob(f"*{suffix}"):
+        if p.is_file() and "_T-" not in p.name:
+            found.add(p)
+    # Zarr nested well layout: <plate>/<row>/<col>/<suffix> or <plate>/<well>/<suffix>.
+    for pat in (f"*/*/*/{suffix}", f"*/*/{suffix}"):
+        for p in pq_dir.glob(pat):
+            if p.is_file():
+                found.add(p)
+    return sorted(found)
+
+
 # ---------------------------------------------------------------------------
 # Main probe
 # ---------------------------------------------------------------------------
@@ -129,6 +200,7 @@ def probe_geometry(analysis_dir: Path, config_path: Path) -> dict:
         geo["n_tiles_per_well_per_cycle_sbs"] = _max_tiles_per_well_per_round(
             sbs_rows, "cycle"
         )
+        geo["n_tiles_per_plate_sbs"] = _max_tiles_per_plate(sbs_rows)
     else:
         geo["n_plates"] = None
         geo["n_wells"] = None
@@ -136,6 +208,7 @@ def probe_geometry(analysis_dir: Path, config_path: Path) -> dict:
         geo["n_channels_per_cycle_sbs"] = None
         geo["n_tiles_per_well_sbs"] = None
         geo["n_tiles_per_well_per_cycle_sbs"] = None
+        geo["n_tiles_per_plate_sbs"] = None
 
     # Probe phenotype combo TSV.
     ph_combo_fp = analysis_dir / cfg.get("preprocess", {}).get(
@@ -157,15 +230,36 @@ def probe_geometry(analysis_dir: Path, config_path: Path) -> dict:
         geo["n_tiles_per_well_per_round_phenotype"] = _max_tiles_per_well_per_round(
             ph_rows, "round"
         )
+        geo["n_tiles_per_plate_phenotype"] = _max_tiles_per_plate(ph_rows)
     else:
         geo["n_rounds_phenotype"] = None
         geo["n_channels_per_round_phenotype"] = None
         geo["n_tiles_per_well_phenotype"] = None
         geo["n_tiles_per_well_per_round_phenotype"] = None
+        geo["n_tiles_per_plate_phenotype"] = None
 
-    # Channel combos (phenotype side, from config).
-    ph_channels = cfg.get("preprocess", {}).get("phenotype_channels_metadata", []) or []
+    # Load screen.yaml (optional) for channel / library fallbacks.
+    screen_yaml = analysis_dir / "screen.yaml"
+    try:
+        screen_doc = yaml.safe_load(screen_yaml.read_text()) or {} if screen_yaml.exists() else {}
+    except (yaml.YAMLError, OSError):
+        screen_doc = {}
+
+    # Channel count (phenotype side): prefer phenotype.channel_names, then
+    # preprocess.phenotype_channels_metadata, then screen.yaml phenotype.channels.
+    ph_channels = (
+        (cfg.get("phenotype") or {}).get("channel_names")
+        or (cfg.get("preprocess") or {}).get("phenotype_channels_metadata")
+        or (screen_doc.get("phenotype") or {}).get("channels")
+        or []
+    )
     geo["n_channels_phenotype"] = len(ph_channels) if ph_channels else None
+    if geo.get("n_tiles_per_well_phenotype") and geo.get("n_channels_phenotype"):
+        geo["well_phenotype_tile_channels"] = (
+            int(geo["n_tiles_per_well_phenotype"]) * int(geo["n_channels_phenotype"])
+        )
+    else:
+        geo["well_phenotype_tile_channels"] = None
 
     # Channel-combo count — used by per_well_per_combo rules
     # (format_singlecell_anndata, phate_leiden_clustering, etc.). Probe from
@@ -180,10 +274,12 @@ def probe_geometry(analysis_dir: Path, config_path: Path) -> dict:
         channel_combos = cluster.get("channel_combos") or []
         geo["n_channel_combos"] = len(channel_combos) if channel_combos else None
 
-    # Library size — read perturbation design table (sgRNA file) if config
-    # points to one. Try common config keys.
+    # Library size — read perturbation design / barcode table if config or
+    # screen.yaml points to one.
     library_fp = None
     for k in (
+        "df_barcode_library_fp",
+        "df_design_fp",
         "sgRNA_design_fp",
         "perturbation_table_fp",
         "barcode_table_fp",
@@ -191,16 +287,27 @@ def probe_geometry(analysis_dir: Path, config_path: Path) -> dict:
     ):
         for section in (
             cfg,
+            cfg.get("sbs", {}),
             cfg.get("preprocess", {}),
             cfg.get("classify", {}),
             cfg.get("aggregate", {}),
         ):
             v = section.get(k) if isinstance(section, dict) else None
             if v:
-                library_fp = analysis_dir / v
-                break
+                cand = Path(v)
+                cand = cand if cand.is_absolute() else analysis_dir / cand
+                if cand.exists():
+                    library_fp = cand
+                    break
         if library_fp:
             break
+    if not library_fp:
+        raw_lib = (screen_doc.get("library") or {}).get("raw_design_table_fp")
+        if raw_lib:
+            cand = Path(raw_lib)
+            cand = cand if cand.is_absolute() else analysis_dir / cand
+            if cand.exists():
+                library_fp = cand
 
     if library_fp and library_fp.exists():
         try:
@@ -240,6 +347,40 @@ def probe_geometry(analysis_dir: Path, config_path: Path) -> dict:
             )
         except OSError:
             pass
+    if not geo.get("library_n_genes"):
+        declared = (screen_doc.get("library") or {}).get("number_of_genes")
+        try:
+            geo["library_n_genes"] = int(declared) if declared else None
+        except (TypeError, ValueError):
+            pass
+
+    # Upstream well-level parquet footprints drive merge/aggregate memory formulas.
+    root_fp_raw = (cfg.get("all") or {}).get("root_fp") or "brieflow_output"
+    root_fp = Path(root_fp_raw)
+    if not root_fp.is_absolute():
+        root_fp = analysis_dir / root_fp
+    ph_pq_dir = root_fp / "phenotype" / "parquets"
+    if ph_pq_dir.exists():
+        ph_pqs = _well_level_parquets(ph_pq_dir, "phenotype_cp.parquet")
+        ps = _parquet_stats(ph_pqs)
+        if ps:
+            geo["max_phenotype_well_mb"] = ps.get("max_mb")
+            geo["total_phenotype_mb"] = ps.get("total_mb")
+            if ps.get("n_cols"):
+                geo["n_phenotype_features"] = ps["n_cols"]
+    merge_pq_dir = root_fp / "merge" / "parquets"
+    if merge_pq_dir.exists():
+        merge_pqs = _well_level_parquets(merge_pq_dir, "merge_final.parquet")
+        ms = _parquet_stats(merge_pqs)
+        if ms:
+            geo["max_merge_well_mb"] = ms.get("max_mb")
+            geo["total_merge_mb"] = ms.get("total_mb")
+            if ms.get("max_rows"):
+                geo["max_merge_well_cells"] = ms["max_rows"]
+            if ms.get("total_rows"):
+                geo["total_merge_cells"] = ms["total_rows"]
+            if ms.get("n_cols"):
+                geo["n_merge_features"] = ms["n_cols"]
 
     return geo
 

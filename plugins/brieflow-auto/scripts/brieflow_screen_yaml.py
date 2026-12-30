@@ -149,10 +149,61 @@ def missing_required(screen: dict) -> list[str]:
     return missing
 
 
-def check(analysis_dir: Path) -> dict:
-    """{"path", "exists", "parses", "missing"} for <analysis_dir>/screen.yaml."""
+def missing_channel_descriptions(screen: dict) -> list[str]:
+    """Biological names of phenotype.channels entries whose ``description`` is blank.
+
+    brieflow's mozzarellm adapter copies each channel's ``description`` verbatim into
+    the screen context sent to the LLM; filling them during the interview ensures the
+    model knows what every stain or marker actually measures.
+    """
+    screen = screen or {}
+    channels = _lookup(screen, "phenotype.channels") or []
+    missing: list[str] = []
+    for ch in channels:
+        if not isinstance(ch, dict):
+            continue
+        name = ch.get("biological_name")
+        if _blank(name):
+            continue
+        if _blank(ch.get("description")):
+            missing.append(str(name))
+    return missing
+
+
+def set_channel_descriptions(analysis_dir: Path, descriptions: dict[str, str]) -> list[str]:
+    """Fill ``phenotype.channels[].description`` in <analysis_dir>/screen.yaml.
+
+    Matches entries by ``biological_name`` and writes non-empty descriptions back to
+    screen.yaml without altering other fields. Returns the updated channel names.
+    """
     path = Path(analysis_dir) / "screen.yaml"
-    out = {"path": str(path), "exists": path.is_file(), "parses": False, "missing": []}
+    screen = yaml.safe_load(path.read_text()) or {}
+    channels = (screen.get("phenotype") or {}).get("channels") or []
+    updated: list[str] = []
+    for ch in channels:
+        if not isinstance(ch, dict):
+            continue
+        name = str(ch.get("biological_name") or "")
+        desc = (descriptions.get(name) or "").strip()
+        if name and desc:
+            ch["description"] = desc
+            updated.append(name)
+    if updated:
+        path.write_text(yaml.safe_dump(screen, sort_keys=False))
+    return updated
+
+
+def check(analysis_dir: Path) -> dict:
+    """{"path", "exists", "parses", "missing", "missing_channel_descriptions"} for
+    <analysis_dir>/screen.yaml."""
+    path = Path(analysis_dir) / "screen.yaml"
+    out = {
+        "path": str(path),
+        "exists": path.is_file(),
+        "parses": False,
+        "missing": [],
+        "missing_channel_descriptions": [],
+    }
     if not out["exists"]:
         out["missing"] = ["screen.yaml"]
         return out
@@ -163,6 +214,7 @@ def check(analysis_dir: Path) -> dict:
         return out
     out["parses"] = True
     out["missing"] = missing_required(screen)
+    out["missing_channel_descriptions"] = missing_channel_descriptions(screen)
     return out
 
 

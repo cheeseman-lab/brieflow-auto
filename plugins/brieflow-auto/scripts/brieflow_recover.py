@@ -66,6 +66,9 @@ from brieflow_classify import classify_failure  # noqa: E402,F401  (re-export: f
 #     peak is already known to be at-cap and unreliable as a bottom line.
 OOM_FIRST_BUMP_X = 4.0
 OOM_REPEAT_BUMP_X = 4.0
+# Above 64 GB, use a 2x OOM bump clamped to partition max node size to avoid overshooting.
+HIGH_MEM_BUMP_THRESHOLD_MB = 64_000
+OOM_HIGH_MEM_BUMP_X = 2.0
 
 # Threshold to call "peak-at-cap" — within 5% of the request, indistinguishable
 # from "killed before allocating more."
@@ -119,6 +122,7 @@ def compute_oom_bump(
     sacct: dict,
     current_recommendation: dict | None,
     formula_floor: int | None = None,
+    max_mem_mb: int | None = None,
 ) -> tuple[int, str]:
     """Compute the new mem_mb_recommended after an OOM.
 
@@ -137,19 +141,22 @@ def compute_oom_bump(
     else:
         prev_rec = 0
 
+    high_mem = max(cap_at_peak, observed_peak, prev_rec or 0) >= HIGH_MEM_BUMP_THRESHOLD_MB
     if at_cap:
         # observed_peak unreliable — bump from cap-at-peak.
-        new_mem = _ceil_to_step(cap_at_peak * OOM_REPEAT_BUMP_X)
+        mult = OOM_HIGH_MEM_BUMP_X if high_mem else OOM_REPEAT_BUMP_X
+        new_mem = _ceil_to_step(cap_at_peak * mult)
         reason = (
             f"peak-at-cap ({observed_peak:.0f} MB at {cap_at_peak:.0f} MB cap); "
-            f"bumping {OOM_REPEAT_BUMP_X}x cap → {new_mem} MB"
+            f"bumping {mult}x cap → {new_mem} MB"
         )
     else:
         # First-time OOM with peak below cap — bump from observed peak.
-        new_mem = _ceil_to_step(observed_peak * OOM_FIRST_BUMP_X)
+        mult = OOM_HIGH_MEM_BUMP_X if high_mem else OOM_FIRST_BUMP_X
+        new_mem = _ceil_to_step(observed_peak * mult)
         reason = (
             f"observed peak {observed_peak:.0f} MB (< cap {cap_at_peak:.0f} MB); "
-            f"bumping {OOM_FIRST_BUMP_X}x peak → {new_mem} MB"
+            f"bumping {mult}x peak → {new_mem} MB"
         )
 
     # Never recommend less than the previous recommendation.
@@ -161,6 +168,13 @@ def compute_oom_bump(
     if formula_floor and new_mem < formula_floor:
         new_mem = _ceil_to_step(formula_floor)
         reason += f" (raised to the rule's formula estimate {formula_floor} MB)"
+
+    if max_mem_mb and max_mem_mb > 0 and new_mem > max_mem_mb:
+        if cap_at_peak >= max_mem_mb * PEAK_AT_CAP_FRAC:
+            reason += f" (already OOM at node ceiling {max_mem_mb} MB)"
+        else:
+            new_mem = int(max_mem_mb)
+            reason += f" (capped at node ceiling {max_mem_mb} MB)"
 
     return new_mem, reason
 
@@ -249,6 +263,17 @@ def main() -> int:
         help="Modules in scope, in order. Last one is the terminal module.",
     )
     p.add_argument(
+        "--config",
+        default="config/config.yml",
+        help="Config file relative to --analysis-dir (for plate output verification).",
+    )
+    p.add_argument(
+        "--only-plate",
+        type=int,
+        default=None,
+        help="Single plate in scope (for plate-branched runs).",
+    )
+    p.add_argument(
         "--mem-recs",
         type=Path,
         default=None,
@@ -333,10 +358,24 @@ def main() -> int:
         except (json.JSONDecodeError, OSError):
             pass
 
+    node_max_mem_mb: int | None = None
+    if args.backend == "slurm":
+        try:
+            from brieflow_compute import probe_partition_max_mem_mb
+
+            node_max_mem_mb = probe_partition_max_mem_mb(_profile_partition(analysis_dir))
+        except Exception:
+            node_max_mem_mb = None
+    effective_mem_cap = (
+        min(MAX_REASONABLE_MEM_MB, node_max_mem_mb)
+        if node_max_mem_mb and node_max_mem_mb > 0
+        else MAX_REASONABLE_MEM_MB
+    )
+
     try:
         from brieflow_resolve_resources import formula_caps
 
-        formula_floors = formula_caps(analysis_dir)
+        formula_floors = formula_caps(analysis_dir, node_max_mem_mb=node_max_mem_mb)
     except Exception as e:  # the floor is a refinement; never block classification on it
         info(f"formula floor unavailable: {e}")
         formula_floors = {}
@@ -346,9 +385,24 @@ def main() -> int:
     info(f"terminal_module={terminal_module} modules={args.modules}")
     info(f"attempt={args.attempt}/{args.max_attempts}")
 
+    # Verify master log errors and all plate outputs before accepting any terminal marker.
+    master_log = find_master_log(analysis_dir, args.flow_log)
+    errors = parse_errors_from_master_log(master_log) if master_log else []
+    try:
+        from brieflow_phases import verify_phase_plates
+
+        plate_check = verify_phase_plates(
+            analysis_dir,
+            terminal_module,
+            config_rel=args.config,
+            only_plate=args.only_plate,
+        )
+    except Exception:
+        plate_check = {"ok": True, "missing_plates": []}
+
     # ---- success check ----
     success_logs = find_terminal_marker_logs(analysis_dir, terminal_module, since=args.since)
-    if success_logs:
+    if success_logs and not args.oom_rule and not errors and plate_check.get("ok", True):
         info(
             f"all_{terminal_module} marker present in: {[str(p) for p in success_logs]}"
         )
@@ -361,9 +415,12 @@ def main() -> int:
             }
         )
         return 2  # 2 means "no failure detected"
+    if success_logs and (errors or not plate_check.get("ok", True)):
+        info(
+            f"ignoring partial terminal marker(s) ({len(success_logs)} log(s)): "
+            f"master_errors={len(errors)} missing_plates={plate_check.get('missing_plates')}"
+        )
 
-    # ---- find master log + parse errors ----
-    master_log = find_master_log(analysis_dir, args.flow_log)
     if not master_log:
         info("ERROR: no snakemake master log found.")
         emit(
@@ -376,7 +433,6 @@ def main() -> int:
         return 0
 
     info(f"master_log={master_log}")
-    errors = parse_errors_from_master_log(master_log)
     diagnostics: list[dict] = []
     if not errors and args.oom_rule:
         # The runloop's cascade monitor terminated Snakemake as soon as N jobs
@@ -596,16 +652,19 @@ def main() -> int:
         for rule, d in sorted(per_rule.items()):
             sacct = d.get("sacct") or {}
             new_mem, reason = compute_oom_bump(
-                sacct, current_recs.get(rule), formula_floors.get(rule)
+                sacct,
+                current_recs.get(rule),
+                formula_floors.get(rule),
+                max_mem_mb=effective_mem_cap,
             )
 
-            if new_mem > MAX_REASONABLE_MEM_MB:
+            if new_mem > effective_mem_cap:
                 bumps_skipped.append(
                     {
                         "rule": rule,
                         "would_be_new_mem_mb": new_mem,
                         "reason": (
-                            f"exceeds MAX_REASONABLE_MEM_MB={MAX_REASONABLE_MEM_MB}"
+                            f"exceeds node/max ceiling {effective_mem_cap} MB"
                         ),
                     }
                 )
@@ -632,14 +691,15 @@ def main() -> int:
                 }
             )
 
-        # If every bump was skipped for exceeding MAX_REASONABLE_MEM_MB, escalate.
+        # Escalate if every bump exceeded the effective node/max memory ceiling.
         if not bumps_written:
             emit(
                 {
                     "action": "escalate",
                     "reason": (
                         f"all {len(bumps_skipped)} OOM-rule bumps exceed "
-                        f"MAX_REASONABLE_MEM_MB={MAX_REASONABLE_MEM_MB}; "
+                        f"ceiling {effective_mem_cap} MB "
+                        f"(MAX_REASONABLE_MEM_MB={MAX_REASONABLE_MEM_MB}); "
                         "dataset-scale issue, ask cluster IT or revisit script."
                     ),
                     "skipped_bumps": bumps_skipped,
@@ -667,6 +727,23 @@ def main() -> int:
                 "entry_written": primary["entry"],
                 "all_bumps": bumps_written,  # full list for visibility
                 "skipped_bumps": bumps_skipped,
+                "diagnostics": diagnostics,
+                "attempt": args.attempt,
+            }
+        )
+        return 0
+
+    if "recoverable_node_fail" in by_category:
+        node_rules = sorted({d["rule"] for d in by_category["recoverable_node_fail"]})
+        emit(
+            {
+                "action": "resume",
+                "subaction": "node_fail_retry",
+                "rule": node_rules[0],
+                "reason": (
+                    f"transient Slurm node failure (NODE_FAIL/PREEMPTED) on {node_rules} — "
+                    "resuming cleanly without changing memory"
+                ),
                 "diagnostics": diagnostics,
                 "attempt": args.attempt,
             }
@@ -756,11 +833,14 @@ def main() -> int:
         for rule, sacct_list in sorted(sacct_oom_rules.items()):
             best_sacct = max(sacct_list, key=lambda s: s.get("req_mem_mb", 0))
             new_mem, reason = compute_oom_bump(
-                best_sacct, current_recs.get(rule), formula_floors.get(rule)
+                best_sacct,
+                current_recs.get(rule),
+                formula_floors.get(rule),
+                max_mem_mb=effective_mem_cap,
             )
-            if new_mem > MAX_REASONABLE_MEM_MB:
+            if new_mem > effective_mem_cap:
                 info(
-                    f"  skipping {rule}: would-be cap {new_mem} > MAX_REASONABLE_MEM_MB"
+                    f"  skipping {rule}: would-be cap {new_mem} > ceiling {effective_mem_cap}"
                 )
                 continue
             tier = (current_recs.get(rule) or {}).get("tier", "well")

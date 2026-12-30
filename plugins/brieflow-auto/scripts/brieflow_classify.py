@@ -51,9 +51,20 @@ _FD_LIMIT_RES = [
 ]
 
 
+_TRANSIENT_SLURM_STATES = frozenset({"NODE_FAIL", "BOOT_FAIL", "PREEMPTED"})
+
+
 def classify_failure(rule_log_text: str, sacct: dict | None) -> tuple[str, str]:
     """Return (category, evidence) where category ∈
-    {recoverable_oom, nfs_latency, config_mismatch, unknown}."""
+    {recoverable_oom, recoverable_node_fail, nfs_latency, recoverable_fd_limit,
+    config_mismatch, unknown}."""
+    # Transient cluster infrastructure faults (drained/failed node, preemption):
+    # retry cleanly rather than treating as success or a pipeline bug.
+    if sacct and sacct.get("state") in _TRANSIENT_SLURM_STATES:
+        return (
+            "recoverable_node_fail",
+            f"sacct State={sacct['state']} (transient cluster node fault; retry)",
+        )
     # OOM signals (any of: slurmstepd line, sacct State, exit 137, or
     # FAILED-with-MaxRSS-near-cap which is an OOM that slurmstepd happened
     # to mark as plain FAILED instead of OUT_OF_MEMORY — caught 2026-05-11

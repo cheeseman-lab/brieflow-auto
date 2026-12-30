@@ -55,7 +55,7 @@ NOTIFY_SH = SCRIPT_DIR / "brieflow_notify.sh"
 # Shared diagnostic-bundle helpers (HARDENING #14).
 sys.path.insert(0, str(SCRIPT_DIR))
 from brieflow_diag import write_diag_bundle  # noqa: E402
-from brieflow_phases import NOTEBOOK_ONLY_PHASES  # noqa: E402
+from brieflow_phases import NOTEBOOK_ONLY_PHASES, snakemake_module, verify_phase_plates  # noqa: E402
 from brieflow_backend import get_backend  # noqa: E402
 from brieflow_hooks import RunLifecycleHooks, get_hooks  # noqa: E402
 from brieflow_monitor import (  # noqa: E402,F401  (re-export: the signal/policy layer)
@@ -535,13 +535,14 @@ def build_run_cmd(
     Operators who want a cold restart should invoke brieflow_run.py directly
     with `--clean-all`.
     """
+    smk_modules = [snakemake_module(m.strip()) for m in modules]
     cmd = [
         sys.executable,
         str(RUN_PY),
         "--analysis-dir",
         str(args.analysis_dir),
         "--modules",
-        *modules,
+        *smk_modules,
         "--config",
         args.config,
         "--backend",
@@ -568,7 +569,7 @@ def build_run_cmd(
         cmd.extend(["--mem-recs", str(args.mem_recs)])
     if notes:
         cmd.extend(["--notes", notes])
-    forcerun = forcerun_for_modules(Path(args.analysis_dir), modules, args.forcerun or [])
+    forcerun = forcerun_for_modules(Path(args.analysis_dir), smk_modules, args.forcerun or [])
     if forcerun:
         cmd.extend(["--forcerun", *forcerun])
     # Branch-and-converge: restrict this run to a single plate (runner SBS
@@ -585,13 +586,14 @@ def build_recover_cmd(
     oom_rule: str | None = None,
     since: float | None = None,
 ) -> list[str]:
+    smk_modules = [snakemake_module(m.strip()) for m in modules]
     cmd = [
         sys.executable,
         str(RECOVER_PY),
         "--analysis-dir",
         str(args.analysis_dir),
         "--modules",
-        *modules,
+        *smk_modules,
         "--attempt",
         str(attempt),
         "--max-attempts",
@@ -599,6 +601,10 @@ def build_recover_cmd(
     ]
     if args.mem_recs:
         cmd.extend(["--mem-recs", str(args.mem_recs)])
+    if getattr(args, "config", None):
+        cmd.extend(["--config", str(args.config)])
+    if getattr(args, "only_plate", None) is not None:
+        cmd.extend(["--only-plate", str(args.only_plate)])
     cmd.extend(["--backend", args.backend])
     if since is not None:
         cmd.extend(["--since", str(since)])
@@ -761,7 +767,11 @@ def run_one_phase(
     # Notebook-only phases (classify) configure config.yml but have no snakemake
     # module, so there is nothing to submit. Drop them; a bucket that contains
     # only notebook-only phases is a no-op success.
-    runnable = [m for m in modules if m.strip() not in NOTEBOOK_ONLY_PHASES]
+    runnable = [
+        snakemake_module(m.strip())
+        for m in modules
+        if m.strip() not in NOTEBOOK_ONLY_PHASES
+    ]
     if not runnable:
         notify(
             args.analysis_dir,
@@ -824,10 +834,14 @@ def run_one_phase(
     # rule we've seen recover.py classify; identical fingerprint twice in a
     # row → the bump is not fixing the failure, escalate.
     last_fingerprints: dict[str, str] = {}
+    # Per-rule OOM retry budget so distinct rules do not consume each other's attempts.
+    oom_attempts_by_rule: dict[str, int] = {}
+    non_oom_attempts = 0
+    max_total_iters = max(args.max_attempts * 5, args.max_attempts)
 
     final_exit = 1
     try:
-        for attempt in range(1, args.max_attempts + 1):
+        for attempt in range(1, max_total_iters + 1):
             ctx.attempt_started_ts = time.time()
             # Reset cascade detection state for this attempt.
             ctx.oom_cascade_detected = False
@@ -837,7 +851,7 @@ def run_one_phase(
             notify(
                 args.analysis_dir,
                 tag,
-                f"attempt {attempt}/{args.max_attempts} starting",
+                f"attempt {attempt} (budget {args.max_attempts}/rule) starting",
             )
             run_cmd = build_run_cmd(args, modules, tag, notes, attempt)
             t0 = time.time()
@@ -915,10 +929,12 @@ def run_one_phase(
                 f"terminal_marker_present={run_summary.get('terminal_marker_present')}); "
                 f"invoking brieflow_recover.py",
             )
+            # Let recover.py classify/bump while runloop enforces per-rule OOM and non-OOM caps.
+            rec_attempt = min(non_oom_attempts + 1, args.max_attempts)
             rec_cmd = build_recover_cmd(
                 args,
                 modules,
-                attempt,
+                rec_attempt,
                 oom_rule=run_summary.get("cascade_rule"),
                 since=ctx.attempt_started_ts,
             )
@@ -938,6 +954,38 @@ def run_one_phase(
 
             act = action.get("action")
             if act == "resume":
+                # Per-rule OOM attempt budget vs shared non-OOM budget.
+                bumped_rules = [
+                    b.get("rule") for b in (action.get("all_bumps") or []) if b.get("rule")
+                ]
+                if bumped_rules:
+                    exhausted = []
+                    for br in bumped_rules:
+                        oom_attempts_by_rule[br] = oom_attempts_by_rule.get(br, 0) + 1
+                        if oom_attempts_by_rule[br] >= args.max_attempts:
+                            exhausted.append(br)
+                    if exhausted:
+                        notify(
+                            args.analysis_dir,
+                            tag,
+                            f"ESCALATE attempt {attempt}: rule(s) {exhausted} reached "
+                            f"per-rule OOM cap ({args.max_attempts})",
+                            priority="action_needed",
+                        )
+                        final_exit = 1
+                        break
+                else:
+                    non_oom_attempts += 1
+                    if non_oom_attempts >= args.max_attempts:
+                        notify(
+                            args.analysis_dir,
+                            tag,
+                            f"ESCALATE attempt {attempt}: reached max_attempts={args.max_attempts}",
+                            priority="action_needed",
+                        )
+                        final_exit = 1
+                        break
+
                 # HARDENING #15: refuse to re-bump after an identical
                 # fingerprint two attempts in a row. The bump didn't help —
                 # this isn't an OOM, it's a real bug that needs a human.
@@ -972,11 +1020,23 @@ def run_one_phase(
                 notify(args.analysis_dir, tag, " | ".join(bits), priority="warning")
                 continue
             elif act == "success":
-                # recover.py found the terminal marker present despite
-                # brieflow_run.py reporting failure (typically: snakemake
-                # exited non-zero on a no-op resume, OR a prior phase's
-                # marker in a log written during this attempt). recover.py
-                # ignores logs older than the attempt — phase is complete.
+                # Verify all expected plate outputs before accepting terminal-marker success.
+                plate_check = verify_phase_plates(
+                    args.analysis_dir,
+                    terminal_module,
+                    config_rel=getattr(args, "config", "config/config.yml"),
+                    only_plate=getattr(args, "only_plate", None),
+                )
+                if not plate_check.get("ok", True):
+                    notify(
+                        args.analysis_dir,
+                        tag,
+                        f"ESCALATE attempt {attempt}: recover.py saw terminal marker(s) "
+                        f"but expected plate outputs are missing: {plate_check['missing_plates']}",
+                        priority="action_needed",
+                    )
+                    final_exit = 1
+                    break
                 marker_logs = action.get("marker_logs", [])
                 notify(
                     args.analysis_dir,
@@ -1307,7 +1367,11 @@ def main() -> int:
     if args.modules:
         rc = run_one_phase(args, args.modules, args.tag, args.notes)
         if rc == 0:
-            _known_phases = [p for p in (_qc.PHASES if _qc else []) if p not in NOTEBOOK_ONLY_PHASES]
+            _known_phases = [
+                p
+                for p in (_qc.PHASES if _qc else [])
+                if p not in NOTEBOOK_ONLY_PHASES and p in getattr(_qc, "_EXTRACTORS", ())
+            ]
             for _module in args.modules:
                 if _module.strip() in _known_phases:
                     emit_phase_qc(args.analysis_dir, _module.strip())
@@ -1369,7 +1433,11 @@ def main() -> int:
         # Post-phase QC summary (best-effort): surfaces to the operator and is
         # the artifact the runner will gate on. `modules` is a list[str]; QC
         # keys off each known phase module present.
-        _known_phases = [p for p in (_qc.PHASES if _qc else []) if p not in NOTEBOOK_ONLY_PHASES]
+        _known_phases = [
+            p
+            for p in (_qc.PHASES if _qc else [])
+            if p not in NOTEBOOK_ONLY_PHASES and p in getattr(_qc, "_EXTRACTORS", ())
+        ]
         for _module in modules:
             if _module.strip() in _known_phases:
                 emit_phase_qc(args.analysis_dir, _module.strip())

@@ -55,6 +55,10 @@ RESOLVER_MAP: dict[str, str] = {
     "THRESHOLD_READS": "adaptive_sweep_headless",
     "PEAK_WIDTH": "adaptive_sweep_headless",
     "FINAL_LEIDEN_RESOLUTIONS": "select_final_resolutions",
+    "CHANNEL_COMBO": "select_analyze_clusterings",
+    "CELL_CLASS": "select_analyze_clusterings",
+    "LEIDEN_RESOLUTION": "select_analyze_clusterings",
+    "MOZZARELLM_EXTRA_CLUSTERINGS": "select_analyze_clusterings",
     # --- auto-probe with a live python helper (probe_preprocess composes these) ---
     "SBS_PATH_PATTERN": "infer_path_pattern",
     "PHENOTYPE_PATH_PATTERN": "infer_path_pattern",
@@ -812,4 +816,136 @@ def resolve_phase(phase: str, ctx: dict) -> dict:
                 f"merge: DET_RANGE={det} (auto-probed from the ph/sbs pixel-size ratio)",
             )
 
+    # N0 (analyze): predefine mozzarellm views from screen.yaml + cluster outputs
+    # using brieflow's own panel_tier_clusterings / panel_tier / find_optimal_resolution.
+    if phase == "analyze" and callable(ctx.get("resolve_analyze_selection")):
+        sel = ctx["resolve_analyze_selection"](analysis_dir, conda_env, lab, iv, iv_path)
+        if sel:
+            notify(
+                analysis_dir,
+                tag,
+                f"analyze: selected {len(sel.get('extra_clusterings') or [])} view(s) "
+                f"(primary={sel.get('channel_combo')}/{sel.get('cell_class')}/"
+                f"{sel.get('leiden_resolution')})",
+            )
+
     return {"paused": False, "reason": None}
+
+
+DEFAULT_ANALYZE_PANEL_TIERS = ("full panel", "grouped panel", "DNA-only baseline")
+
+
+def select_analyze_clusterings(
+    analysis_dir,
+    conda_env: str,
+    *,
+    panel_tiers: tuple[str, ...] = DEFAULT_ANALYZE_PANEL_TIERS,
+    metric: str = "balanced",
+    ideal_size_range: tuple[int, int] = (15, 25),
+    use_filtered: bool = False,
+    timeout_s: int = 600,
+) -> dict:
+    """Select predefined mozzarellm annotation views via brieflow's own functions.
+
+    Runs inside ``conda_env`` and delegates directly to brieflow's
+    ``lib.mozzarellm.selection.panel_tier_clusterings``,
+    ``lib.mozzarellm.selection.panel_tier`` and
+    ``lib.cluster.cluster_eval.find_optimal_resolution`` — never reimplementing
+    them in the plugin. Returns::
+
+        {"channel_combo": str | None, "cell_class": str | None,
+         "leiden_resolution": int | float | None,
+         "extra_clusterings": list[dict], "views": list[dict]}
+    """
+    import json
+    import shlex
+    import subprocess
+    from pathlib import Path
+
+    ad = Path(analysis_dir).resolve()
+    payload = json.dumps(
+        {
+            "panel_tiers": list(panel_tiers),
+            "metric": metric,
+            "ideal_size_range": list(ideal_size_range),
+            "use_filtered": bool(use_filtered),
+        }
+    )
+    py_code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import pandas as pd, yaml\n"
+        "from lib.cluster.cluster_eval import find_optimal_resolution\n"
+        "from lib.mozzarellm.selection import panel_tier, panel_tier_clusterings\n"
+        "opts = json.loads(sys.argv[1])\n"
+        "screen = yaml.safe_load(Path('screen.yaml').read_text()) or {}\n"
+        "config = yaml.safe_load(Path('config/config.yml').read_text()) or {}\n"
+        "root_fp = Path(config['all']['root_fp'])\n"
+        "split_comp = bool((config.get('aggregate') or {}).get('split_by_compartment', False))\n"
+        "combos = pd.read_csv(config['cluster']['cluster_combo_fp'], sep='\\t')\n"
+        "tiers = set(opts['panel_tiers'])\n"
+        "candidates = panel_tier_clusterings(screen, config, combos, split_comp)\n"
+        "kept = [\n"
+        "    row for row in candidates\n"
+        "    if panel_tier(screen, config, row['channel_combo']) in tiers\n"
+        "]\n"
+        "if not kept:\n"
+        "    kept = candidates\n"
+        "views = []\n"
+        "extra = []\n"
+        "for row in kept:\n"
+        "    cc = str(row['channel_combo'])\n"
+        "    cls = str(row['cell_class'])\n"
+        "    comp = row.get('compartment_combo') if split_comp else None\n"
+        "    kw = dict(\n"
+        "        root_fp=root_fp, channel_combo=cc, cell_class=cls,\n"
+        "        use_filtered=opts['use_filtered'], metric=opts['metric'],\n"
+        "        ideal_size_range=tuple(opts['ideal_size_range']),\n"
+        "    )\n"
+        "    if split_comp and comp:\n"
+        "        kw['compartment_combo'] = comp\n"
+        "    try:\n"
+        "        res = find_optimal_resolution(**kw)\n"
+        "        opt_res = res.get('optimal_resolution')\n"
+        "    except Exception:\n"
+        "        opt_res = None\n"
+        "    if opt_res is None:\n"
+        "        continue\n"
+        "    if hasattr(opt_res, 'item'):\n"
+        "        opt_res = opt_res.item()\n"
+        "    tier = panel_tier(screen, config, cc)\n"
+        "    entry = {'channel_combo': cc, 'cell_class': cls, 'leiden_resolution': 'optimal'}\n"
+        "    if split_comp and comp:\n"
+        "        entry['compartment_combo'] = comp\n"
+        "    extra.append(entry)\n"
+        "    views.append({**entry, 'resolved_resolution': opt_res, 'tier': tier})\n"
+        "primary = next((v for v in views if v['tier'] == 'full panel'), views[0] if views else None)\n"
+        "out = {\n"
+        "    'channel_combo': primary['channel_combo'] if primary else None,\n"
+        "    'cell_class': primary['cell_class'] if primary else None,\n"
+        "    'leiden_resolution': primary['resolved_resolution'] if primary else None,\n"
+        "    'extra_clusterings': extra,\n"
+        "    'views': views,\n"
+        "}\n"
+        "print('__ANALYZE_SELECTION__=' + json.dumps(out))\n"
+    )
+    cmd = (
+        f'eval "$(conda shell.bash hook)" && conda activate {shlex.quote(conda_env)} && '
+        f"PYTHONNOUSERSITE=1 python -c {shlex.quote(py_code)} {shlex.quote(payload)}"
+    )
+    proc = subprocess.run(
+        ["bash", "-lc", cmd],
+        cwd=str(ad),
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"select_analyze_clusterings failed (rc={proc.returncode}): "
+            f"{(proc.stderr or proc.stdout or '').strip()[-500:]}"
+        )
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("__ANALYZE_SELECTION__="):
+            return json.loads(line[len("__ANALYZE_SELECTION__=") :])
+    raise RuntimeError("select_analyze_clusterings produced no selection payload")
